@@ -1,0 +1,31 @@
+#!/bin/sh
+# Wake-on-WLAN triggers for the Wi-Fi chip (wlan-wowlan.service, udev rule
+# 70-instantnoodle-wowlan.rules).
+#
+# Without any, the kernel (cfg80211) disconnects from the access point
+# before every suspend. On this phone that disconnect then aborts the very
+# suspend (the deauth frame's completion, wakeup source "mgmt_txrx tx_cmp",
+# is pending): the phone reconnects, tries to sleep a minute later, and so on
+# all night (~55 reconnects an hour, battery 3-4 %/h instead of ~0.3 %/h).
+# With triggers set the firmware stays associated while the phone sleeps
+# (qcacld's WoW) and wakes it only for these.
+#
+# From udev the device may not be reachable through nl80211 yet (the event
+# comes before cfg80211 has registered it): a few tries, half a second apart.
+phys=${1:-$(ls /sys/class/ieee80211 2>/dev/null)}
+status=0
+for phy in $phys; do
+    tries=10
+    until /usr/sbin/iw phy "$phy" wowlan enable disconnect magic-packet gtk-rekey-failure \
+            eap-identity-request 4way-handshake 2>/dev/null; do
+        tries=$((tries - 1))
+        if [ "$tries" -le 0 ]; then
+            echo "wlan-wowlan: $phy: could not set wake-on-WLAN" >&2
+            status=1
+            continue 2
+        fi
+        sleep 0.5
+    done
+    echo "wlan-wowlan: $phy: $(/usr/sbin/iw phy "$phy" wowlan show | head -1)"
+done
+exit $status

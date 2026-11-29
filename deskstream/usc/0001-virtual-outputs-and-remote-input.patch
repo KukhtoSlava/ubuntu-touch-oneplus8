@@ -1,0 +1,274 @@
+diff --git a/src/mir_input_configuration.cpp b/src/mir_input_configuration.cpp
+index 8d2cf32..685e888 100644
+--- a/src/mir_input_configuration.cpp
++++ b/src/mir_input_configuration.cpp
+@@ -19,6 +19,8 @@
+ #include "mir/input/input_device_hub.h"
+ #include "mir/input/device.h"
+ 
++#include <string>
++
+ namespace mi = mir::input;
+ 
+ namespace
+@@ -80,6 +82,16 @@ void lsc::MirInputConfiguration::device_added(std::shared_ptr<mi::Device> const&
+ {
+     std::lock_guard<decltype(devices_lock)> lock(devices_lock);
+ 
++    // deskstream's remote pointer tracks the cursor itself: it needs plain
++    // 1:1 motion, not the user's mouse speed and acceleration settings.
++    if (dev->name().rfind("deskstream", 0) == 0)
++    {
++        if (contains(dev->capabilities(), mi::DeviceCapability::pointer))
++            dev->apply_pointer_configuration(MirPointerConfig{
++                mir_pointer_handedness_right, mir_pointer_acceleration_none, 0.0, 1.0, 1.0});
++        return;
++    }
++
+     if (contains(dev->capabilities(), mi::DeviceCapability::touchpad))
+     {
+         touchpads.insert(dev);
+diff --git a/src/mir_screen.cpp b/src/mir_screen.cpp
+index 6c8f38e..b74c82f 100644
+--- a/src/mir_screen.cpp
++++ b/src/mir_screen.cpp
+@@ -64,6 +64,15 @@ bool is_external(mir::graphics::DisplayConfigurationOutputType type)
+            type == DisplayConfigurationOutputType::tv;
+ }
+ 
++// Virtual outputs are created on demand by screencasts (deskstream's remote
++// desktop). They are not screens of this device: powering the panel off must
++// not power them off (the nested shell would stop drawing there), and they
++// must not count as the device's active outputs.
++bool is_virtual(mir::graphics::DisplayConfigurationOutputType type)
++{
++    return type == mir::graphics::DisplayConfigurationOutputType::virt;
++}
++
+ lsc::ActiveOutputs count_active_outputs(
+     mir::graphics::DisplayConfiguration const& display_configuration)
+ {
+@@ -72,6 +81,13 @@ lsc::ActiveOutputs count_active_outputs(
+     display_configuration.for_each_output(
+         [&active_outputs](mir::graphics::DisplayConfigurationOutput const& output)
+         {
++            if (is_virtual(output.type))
++            {
++                if (output.connected && output.used &&
++                    output.power_mode == MirPowerMode::mir_power_mode_on)
++                    ++active_outputs.virt;
++                return;
++            }
+             if (output.connected &&
+                 output.used &&
+                 output.power_mode == MirPowerMode::mir_power_mode_on)
+@@ -264,6 +280,7 @@ try
+         [&](const mg::UserDisplayConfigurationOutput displayConfigOutput) {
+             if (displayConfigOutput.connected &&
+                 displayConfigOutput.used &&
++                !is_virtual(displayConfigOutput.type) &&
+                 filter(displayConfigOutput))
+             {
+                 displayConfigOutput.power_mode = mode;
+@@ -275,6 +292,9 @@ try
+ 
+     display->configure(*displayConfig.get());
+ 
++    // Not for virtual outputs: they have no display buffer of their own
++    // (screencasts render them), and compositing to the powered-off panel
++    // aborts with EGL_BAD_ACCESS on the android platform.
+     if (has_active_outputs(*displayConfig))
+         compositor->start();
+ 
+diff --git a/src/screen.h b/src/screen.h
+index c4eb56c..49a5027 100644
+--- a/src/screen.h
++++ b/src/screen.h
+@@ -27,17 +27,22 @@ namespace lsc
+ 
+ struct ActiveOutputs
+ {
+-    ActiveOutputs(int i, int e) : internal{i}, external{e} {}
++    ActiveOutputs(int i, int e, int v = 0) : internal{i}, external{e}, virt{v} {}
+     ActiveOutputs() : ActiveOutputs{0, 0} {}
+ 
+     bool operator==(ActiveOutputs const& other) const
+     {
+         return internal == other.internal &&
+-               external == other.external;
++               external == other.external &&
++               virt == other.virt;
+     }
+ 
+     int internal;
+     int external;
++    /* Powered virtual outputs (screencast-created). Not screens of the
++     * device, so not part of the D-Bus ActiveOutputs property; sessions
++     * must stay visible for them, though. */
++    int virt;
+ };
+ 
+ using ActiveOutputsHandler = std::function<void(ActiveOutputs const&)>;
+diff --git a/src/screen_event_handler.cpp b/src/screen_event_handler.cpp
+index 599db18..4ed9a15 100644
+--- a/src/screen_event_handler.cpp
++++ b/src/screen_event_handler.cpp
+@@ -15,6 +15,12 @@
+  */
+ 
+ #include "screen_event_handler.h"
++
++#include <mir/input/device.h>
++#include <mir/input/input_device_hub.h>
++#include <mir/input/input_device_observer.h>
++
++#include <string>
+ #include "power_button_event_sink.h"
+ #include "user_activity_event_sink.h"
+ #include "clock.h"
+@@ -36,12 +42,65 @@ lsc::ScreenEventHandler::ScreenEventHandler(
+ {
+ }
+ 
++namespace
++{
++struct RemoteDeviceObserver : mir::input::InputDeviceObserver
++{
++    lsc::ScreenEventHandler* handler;
++    explicit RemoteDeviceObserver(lsc::ScreenEventHandler* handler) : handler{handler} {}
++
++    static bool is_remote(mir::input::Device const& device)
++    {
++        return device.name().rfind("deskstream", 0) == 0;
++    }
++    void device_added(std::shared_ptr<mir::input::Device> const& device) override
++    {
++        if (is_remote(*device))
++            handler->set_remote_device(device->id(), true);
++    }
++    void device_changed(std::shared_ptr<mir::input::Device> const&) override {}
++    void device_removed(std::shared_ptr<mir::input::Device> const& device) override
++    {
++        handler->set_remote_device(device->id(), false);
++    }
++    void changes_complete() override {}
++};
++}
++
++lsc::ScreenEventHandler::~ScreenEventHandler()
++{
++    if (hub && observer)
++        hub->remove_observer(observer);
++}
++
++void lsc::ScreenEventHandler::watch_devices(
++    std::shared_ptr<mir::input::InputDeviceHub> const& device_hub)
++{
++    hub = device_hub;
++    observer = std::make_shared<RemoteDeviceObserver>(this);
++    hub->add_observer(observer);
++}
++
++void lsc::ScreenEventHandler::set_remote_device(MirInputDeviceId id, bool remote)
++{
++    std::lock_guard<std::mutex> lock{remote_mutex};
++    if (remote)
++        remote_devices.insert(id);
++    else
++        remote_devices.erase(id);
++}
++
+ bool lsc::ScreenEventHandler::handle(MirEvent const& event)
+ {
+     if (mir_event_get_type(&event) != mir_event_type_input)
+         return false;
+ 
+     auto const input_event = mir_event_get_input_event(&event);
++    {
++        std::lock_guard<std::mutex> lock{remote_mutex};
++        if (remote_devices.count(mir_input_event_get_device_id(input_event)))
++            return false;
++    }
+     auto const input_event_type = mir_input_event_get_type(input_event);
+ 
+     if (input_event_type == mir_input_event_type_key)
+diff --git a/src/screen_event_handler.h b/src/screen_event_handler.h
+index 3be3695..95d2924 100644
+--- a/src/screen_event_handler.h
++++ b/src/screen_event_handler.h
+@@ -23,6 +23,11 @@
+ #include <memory>
+ #include <mutex>
+ #include <chrono>
++#include <set>
++
++#include <mir_toolkit/event.h>
++
++namespace mir { namespace input { class InputDeviceHub; class InputDeviceObserver; } }
+ 
+ namespace lsc
+ {
+@@ -37,9 +42,16 @@ public:
+         std::shared_ptr<PowerButtonEventSink> const& power_button_event_sink,
+         std::shared_ptr<UserActivityEventSink> const& user_activity_event_sink,
+         std::shared_ptr<Clock> const& clock);
++    ~ScreenEventHandler();
+ 
+     bool handle(MirEvent const& event) override;
+ 
++    /* Input from devices whose name starts with "deskstream" (remote
++     * desktop clients injecting through uinput) drives the virtual output
++     * only: it must neither wake the device panel nor keep it on. */
++    void watch_devices(std::shared_ptr<mir::input::InputDeviceHub> const& hub);
++    void set_remote_device(MirInputDeviceId id, bool remote);
++
+ private:
+     void notify_activity_changing_power_state();
+     void notify_activity_extending_power_state();
+@@ -52,6 +64,11 @@ private:
+     std::mutex event_mutex;
+     mir::time::Timestamp last_activity_changing_power_state_event_time;
+     mir::time::Timestamp last_activity_extending_power_state_event_time;
++
++    std::mutex remote_mutex;
++    std::set<MirInputDeviceId> remote_devices;
++    std::shared_ptr<mir::input::InputDeviceHub> hub;
++    std::shared_ptr<mir::input::InputDeviceObserver> observer;
+ };
+ 
+ }
+diff --git a/src/server.cpp b/src/server.cpp
+index 8ad9c91..1544db3 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -313,10 +313,12 @@ std::shared_ptr<mi::EventFilter> lsc::Server::the_screen_event_handler()
+     return screen_event_handler(
+         [this]
+         {
+-            return std::make_shared<ScreenEventHandler>(
++            auto const handler = std::make_shared<ScreenEventHandler>(
+                 the_power_button_event_sink(),
+                 the_user_activity_event_sink(),
+                 the_clock());
++            handler->watch_devices(the_input_device_hub());
++            return handler;
+         });
+ }
+ 
+diff --git a/src/session_switcher.cpp b/src/session_switcher.cpp
+index 95618cb..2e8be9a 100644
+--- a/src/session_switcher.cpp
++++ b/src/session_switcher.cpp
+@@ -46,8 +46,11 @@ void lsc::SessionSwitcher::set_screen(std::shared_ptr<Screen> const& screen)
+ 
+     screen->register_active_outputs_handler(this,
+         [this](ActiveOutputs const& active_outputs) {
++            // Virtual outputs count here: the shell must stay visible to
++            // the screencast that shows it while the panel is off.
+             has_active_outputs =
+-                (active_outputs.internal + active_outputs.external != 0);
++                (active_outputs.internal + active_outputs.external +
++                 active_outputs.virt != 0);
+             update_displayed_sessions();
+         }
+     );

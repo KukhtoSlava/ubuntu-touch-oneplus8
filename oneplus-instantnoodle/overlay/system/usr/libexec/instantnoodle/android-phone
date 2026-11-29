@@ -1,0 +1,51 @@
+#!/bin/sh
+# Android (Waydroid) on the screen this is started for: the phone's launcher
+# (usr/share/applications/android.desktop). Waydroid's own launcher entry is
+# hidden from the phone (no X-Lomiri-Touch) and rewritten by Waydroid itself.
+#
+# Android shows on one display at a time: a session running for another one
+# (the PC desktop's, deskshell) is stopped first and started again here.
+here=$(basename "${WAYLAND_DISPLAY:-wayland-0}")
+
+# Waydroid's own launcher entry (it writes one on every start) cannot open
+# Android on the phone: the phone's shell does not see the window as that
+# app's and closes it with Android. Kept hidden: read-only, Waydroid leaves
+# a file it cannot write alone. (deskshell does the same, deskapi.cpp.)
+entry=${XDG_DATA_HOME:-$HOME/.local/share}/applications/Waydroid.desktop
+if ! grep -q '^NoDisplay=true' "$entry" 2>/dev/null || [ -w "$entry" ]; then
+    rm -f "$entry"
+    printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Waydroid' 'Exec=waydroid show-full-ui' \
+        'Icon=/usr/share/icons/hicolor/512x512/apps/waydroid.png' 'NoDisplay=true' > "$entry"
+    chmod 444 "$entry"
+fi
+status=$(LC_ALL=C waydroid status 2>/dev/null)
+display=$(printf '%s\n' "$status" | sed -n 's/^Wayland display:[[:space:]]*//p')
+if printf '%s\n' "$status" | grep -q '^Session:[[:space:]]*RUNNING' && [ "$(basename "$display")" != "$here" ]; then
+    waydroid session stop >/dev/null 2>&1
+    systemctl --user stop deskshell-android.service 2>/dev/null
+fi
+
+# Sound to the phone's speaker while Android shows here. The PC desktop
+# sends Android's streams (application.name "Waydroid") to its own sink and
+# PulseAudio remembers that per application, so new streams are moved back
+# here as long as the session is this display's.
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+pidfile=$runtime/android-phone-sound.pid
+if ! { [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; }; then
+    (
+        move() {
+            d=$(LC_ALL=C waydroid status 2>/dev/null | sed -n 's/^Wayland display:[[:space:]]*//p')
+            [ "$(basename "$d")" = "$here" ] || return 1
+            LC_ALL=C pactl list sink-inputs |
+                awk '/^Sink Input #/ { i = substr($3, 2) } /application.name = "Waydroid"/ { print i }' |
+                while read -r i; do pactl move-sink-input "$i" @DEFAULT_SINK@; done
+        }
+        LC_ALL=C pactl subscribe | while read -r line; do
+            case "$line" in
+                *"'new' on sink-input"*) move || break ;;
+            esac
+        done
+    ) >/dev/null 2>&1 &
+    echo $! > "$pidfile"
+fi
+exec waydroid show-full-ui

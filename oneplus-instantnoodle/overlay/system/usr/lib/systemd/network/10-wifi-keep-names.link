@@ -1,0 +1,7 @@
+# wlan0, p2p0 and wifi-aware0 all sit on this one PCI device, so the default
+# path policy would race to rename each of them to wlp1s0. Keep the kernel names.
+[Match]
+Path=platform-1c00000.qcom,pcie-pci-0000:01:00.0
+
+[Link]
+MACAddressPolicy=none

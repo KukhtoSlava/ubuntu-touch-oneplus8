@@ -1,0 +1,53 @@
+# Ubuntu Touch on the OnePlus 8 (instantnoodle, SM8250 "kona").
+# Halium 13 GSI on top of the LineageOS 20 vendor/odm/dtbo
+# (lineage-20.0-20240213-nightly-instantnoodle-signed.zip).
+# The firmware partitions stay on OxygenOS 13.1.0.593: never flash the
+# firmware images from the Lineage 20 payload (older abl/xbl).
+
+deviceinfo_name="OnePlus 8"
+deviceinfo_manufacturer="OnePlus"
+deviceinfo_codename="instantnoodle"
+deviceinfo_arch="aarch64"
+deviceinfo_halium_version="13"
+deviceinfo_ubuntu_touch_release="24.04-2.x"
+
+# Same commit as the kernel of the Lineage 20 build above (4.19.304,
+# g5dea892fe7e4), so the vendor matches. Local checkout is linked into
+# workdir/downloads by build.sh.
+deviceinfo_kernel_source="https://github.com/LineageOS/android_kernel_oneplus_sm8250"
+deviceinfo_kernel_source_branch="lineage-20"
+deviceinfo_kernel_defconfig="vendor/kona-perf_defconfig vendor/debugfs.config halium.config"
+deviceinfo_kernel_clang_compile="true"
+# Same as Lineage: LLVM=1 LLVM_IAS=1
+deviceinfo_kernel_llvm_compile="true"
+deviceinfo_kernel_image_name="Image"
+
+# Lineage 20 BOARD_KERNEL_CMDLINE + Halium bits.
+deviceinfo_kernel_cmdline="androidboot.console=ttyMSM0 androidboot.hardware=qcom androidboot.memcg=1 androidboot.usbcontroller=a600000.dwc3 cgroup.memory=nokmem,nosocket loop.max_part=7 lpm_levels.sleep_disabled=1 msm_rtb.filter=0x237 reboot=panic_warm service_locator.enable=1 swiotlb=2048 androidboot.selinux=permissive selinux=0 apparmor=1 security=apparmor console=tty0 systempart=/dev/mapper/system_a"
+
+# Boot image: header v2, values from unpack_bootimg on the Lineage 20 boot.img.
+deviceinfo_bootimg_header_version="2"
+deviceinfo_flash_pagesize="4096"
+deviceinfo_flash_offset_base="0x00000000"
+deviceinfo_flash_offset_kernel="0x00008000"
+deviceinfo_flash_offset_ramdisk="0x01000000"
+deviceinfo_flash_offset_second="0x00000000"
+deviceinfo_flash_offset_tags="0x00000100"
+deviceinfo_flash_offset_dtb="0x01f00000"
+deviceinfo_bootimg_os_version="13"
+deviceinfo_bootimg_os_patch_level="2024-01"
+deviceinfo_bootimg_partition_size="100663296"
+deviceinfo_bootimg_qcdt="false"
+deviceinfo_ramdisk_compression="gzip"
+
+# DTB and DTBO taken unchanged from the Lineage 20 build (same kernel source).
+deviceinfo_bootimg_prebuilt_dtb="prebuilt/kona.dtb"
+deviceinfo_prebuilt_dtbo="prebuilt/dtbo.img"
+
+# Keep the existing (isoline / Lineage) recovery for fastbootd for now.
+deviceinfo_has_recovery_partition="false"
+
+# Rootfs goes to the logical system_a partition. Slot a group in super is
+# 7511998464 bytes; vendor_a (~0.9 GB) and odm_a (~0.3 GB) stay there.
+deviceinfo_system_partition_size="5000M"
+deviceinfo_rootfs_image_sector_size="4096"

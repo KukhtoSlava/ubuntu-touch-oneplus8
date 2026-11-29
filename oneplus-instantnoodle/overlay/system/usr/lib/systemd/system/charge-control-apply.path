@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply battery charging settings when they change
+
+[Path]
+PathChanged=/home/phablet/.config/instantnoodle/charging.conf
+Unit=charge-control-apply.service
+
+[Install]
+WantedBy=multi-user.target

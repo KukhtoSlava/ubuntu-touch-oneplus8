@@ -1,0 +1,9 @@
+[Unit]
+Description=Network over USB for Desktop on PC (NCM)
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/instantnoodle/usb-desktop-net enable
+ExecStop=/usr/libexec/instantnoodle/usb-desktop-net disable

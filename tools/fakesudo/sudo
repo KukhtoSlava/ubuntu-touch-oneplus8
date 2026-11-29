@@ -1,0 +1,5 @@
+#!/bin/sh
+# sudo stand-in for running system-image-from-ota.sh under fakeroot:
+# no loop devices -> the script falls back to mke2fs -d.
+case "$1" in losetup|mount|umount|mknod) exit 1;; esac
+exec "$@"

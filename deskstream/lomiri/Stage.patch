@@ -1,0 +1,21 @@
+--- Stage.qml	2026-11-24 21:00:19.037740788 +0100
++++ ../new/Stage.qml	2026-11-24 21:00:19.049740803 +0100
+@@ -648,10 +648,18 @@
+                    : ApplicationInfoInterface.RequestedSuspended
+             property bool temporaryAwaken: ProcessControl.awakenProcesses.indexOf(model.application.appId) >= 0
+ 
++            // instantnoodle: every screen's stage drives the lifecycle of all
++            // apps. With the streamed desktop next to the phone, the phone's
++            // staged stage would suspend (SIGSTOP) every app it does not show,
++            // including those on the desktop, and the last binding wins. While
++            // the desktop exists, only its (windowed) stage decides.
++            readonly property bool drivesLifecycle: Screens.count < 2 ||
++                                                    screenWindow.isVirtual === true
+             property var stateBinding: Binding {
+                 target: model.application
+                 property: "requestedState"
+                 value: applicationDelegate.requestedState
++                when: applicationDelegate.drivesLifecycle
+                 restoreMode: Binding.RestoreBinding
+             }
+ 

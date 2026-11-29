@@ -1,0 +1,26 @@
+--- orig/WindowStateSaver.qml	2026-11-25 08:11:11.355316904 +0100
++++ new/WindowStateSaver.qml	2026-11-25 08:11:11.366316752 +0100
+@@ -35,6 +35,12 @@
+         var defaultHeight = units.gu(50);
+         var windowGeometry = WindowStateStorage.getGeometry(target.appId,
+                                                             Qt.rect(target.windowedX, target.windowedY, defaultWidth, defaultHeight));
++        // instantnoodle: a window saved while its screen was coming or going
++        // (the streamed desktop) has a degenerate size (0x0, or the phone
++        // panel's width from the phone stage); starting from it makes apps
++        // relayout right while they load, which some do not survive.
++        if (windowGeometry.width < units.gu(20) || windowGeometry.height < units.gu(20))
++            windowGeometry = Qt.rect(windowGeometry.x, windowGeometry.y, defaultWidth, defaultHeight);
+ 
+         target.windowedWidth = Qt.binding(function() { return Math.min(Math.max(windowGeometry.width, target.minimumWidth), screenWidth - root.leftMargin); });
+         target.windowedHeight = Qt.binding(function() { return Math.min(Math.max(windowGeometry.height, target.minimumHeight),
+@@ -62,6 +68,10 @@
+         }
+ 
+         WindowStateStorage.saveState(target.appId, state & ~WindowStateStorage.WindowStateMinimized); // clear the minimized bit when saving
++        // instantnoodle: nothing worth keeping from a stage without a screen.
++        if (screenWidth <= 0 || screenHeight <= 0 ||
++                target.normalWidth < units.gu(20) || target.normalHeight < units.gu(20))
++            return;
+         WindowStateStorage.saveGeometry(target.appId, Qt.rect(target.normalX, target.normalY, target.normalWidth, target.normalHeight));
+     }
+ }

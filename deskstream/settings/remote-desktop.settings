@@ -1,0 +1,21 @@
+{
+    "icon": "computer-symbolic",
+    "name": "Desktop on PC",
+    "translations": "lomiri-system-settings",
+    "category": "uncategorized-top",
+    "priority": 10,
+    "keywords": [
+        "desktop",
+        "computer",
+        "pc",
+        "browser",
+        "remote",
+        "screen",
+        "monitor",
+        "convergence"
+    ],
+    "has-dynamic-keywords": false,
+    "has-dynamic-visibility": false,
+    "page-component": "PageComponent.qml",
+    "entry-component": "EntryComponent.qml"
+}

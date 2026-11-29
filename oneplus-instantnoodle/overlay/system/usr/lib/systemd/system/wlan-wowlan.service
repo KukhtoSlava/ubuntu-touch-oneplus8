@@ -1,0 +1,15 @@
+[Unit]
+Description=Wake-on-WLAN triggers: keep Wi-Fi associated while the phone sleeps
+# The Wi-Fi device appears once android-wlan-on has started the driver
+# (udev's 70-instantnoodle-wowlan.rules covers a device created later).
+After=android-wlan-on.service
+Wants=android-wlan-on.service
+ConditionPathExists=/usr/sbin/iw
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/instantnoodle/wlan-wowlan
+
+[Install]
+WantedBy=multi-user.target

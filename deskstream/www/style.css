@@ -1,0 +1,154 @@
+:root {
+  --bg: #f4f4f5;
+  --fg: #1c1c1e;
+  --muted: #5f5f66;
+  --card: #ffffff;
+  --border: #d4d4d8;
+  --accent: #e95420;
+  --accent-fg: #ffffff;
+  --error: #b42318;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111113;
+    --fg: #ededef;
+    --muted: #a1a1aa;
+    --card: #1c1c1f;
+    --border: #3f3f46;
+    --error: #f97066;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif;
+}
+[hidden] { display: none !important; }
+
+main {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+.card, #unsupported > * { max-width: 380px; width: 100%; }
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 24px;
+}
+h1 { font-size: 1.25rem; margin: 0 0 8px; }
+p { color: var(--muted); margin: 0 0 16px; }
+input, button {
+  font: inherit;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  padding: 10px 12px;
+}
+input {
+  width: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  margin-bottom: 12px;
+  letter-spacing: 0.2em;
+}
+.card button {
+  width: 100%;
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+  cursor: pointer;
+}
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#login-error { color: var(--error); margin: 12px 0 0; min-height: 1.45em; }
+
+#desk {
+  position: fixed;
+  inset: 0;
+  background: #000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+#screen {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  outline: none;
+  touch-action: none;
+  cursor: default;
+}
+#bar {
+  position: fixed;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  opacity: 0.25;
+  transition: opacity 0.2s;
+}
+#bar:hover, #bar:focus-within { opacity: 1; }
+#bar button {
+  background: rgba(30, 30, 32, 0.85);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.2);
+  padding: 4px 10px;
+  cursor: pointer;
+}
+#status {
+  color: #fff;
+  background: rgba(30, 30, 32, 0.85);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+#ime {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  border: 0;
+  padding: 0;
+  resize: none;
+}
+label { display: block; font-size: 0.875rem; color: var(--muted); margin-bottom: 4px; }
+#device-name { letter-spacing: normal; }
+.card button.secondary {
+  background: transparent;
+  color: var(--fg);
+  border-color: var(--border);
+}
+#pair-code {
+  font-size: 2.5rem;
+  font-weight: 600;
+  letter-spacing: 0.3em;
+  text-align: center;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+  margin: 8px 0 16px;
+}
+.hint { font-size: 0.875rem; }
+
+#notice {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: rgba(40, 20, 35, 0.92);
+  color: #fff;
+  font: 15px/1.4 Ubuntu, system-ui, sans-serif;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.4);
+  z-index: 10;
+  pointer-events: none;
+}

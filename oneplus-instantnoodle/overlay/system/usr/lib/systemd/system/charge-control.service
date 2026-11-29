@@ -1,0 +1,13 @@
+[Unit]
+Description=Battery charge limit while on cable
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/instantnoodle/charge-control start
+# Always leave charging on when the service stops (shutdown, reboot).
+ExecStop=/usr/libexec/instantnoodle/charge-control stop
+
+[Install]
+WantedBy=multi-user.target

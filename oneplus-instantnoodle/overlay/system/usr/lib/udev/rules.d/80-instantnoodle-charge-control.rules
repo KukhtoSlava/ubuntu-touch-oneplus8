@@ -1,0 +1,2 @@
+# Charge limit: re-evaluate on every charger/battery change (plug, capacity).
+SUBSYSTEM=="power_supply", ACTION=="change", RUN+="/usr/libexec/instantnoodle/charge-control"

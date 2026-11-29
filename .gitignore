@@ -1,0 +1,68 @@
+# Only our own work is tracked: everything at the top level is ignored
+# unless listed here. Kernel, LineageOS, Lomiri sources, images, sysroot and
+# backups stay local (see README.md for where they come from).
+/*
+!/.gitignore
+!/README.md
+!/docs/
+!/deskshell/
+!/deskstream/
+!/pushfix/
+!/tools/
+!/kernel-patches/
+!/oneplus-instantnoodle/
+
+# Build outputs anywhere
+*.o
+*.so
+*.so.*
+__pycache__/
+
+# deskshell
+/deskshell/build/
+/deskshell/build2/
+/deskshell/gen/
+/deskshell/deskshell
+/deskshell/tools/eglprobe
+
+# deskstream
+/deskstream/deskstream
+/deskstream/deskctl
+/deskstream/capture-probe
+/deskstream/convert-bench
+/deskstream/encode-test
+/deskstream/pointer-test
+
+# pushfix: the upstream clone and the built binary
+/pushfix/src/
+/pushfix/lomiri-push-service
+
+# tools: secrets, downloaded toolchains, vendored libraries
+/tools/ut_ssh_key
+/tools/ut_ssh_key.pub
+/tools/hostqt/
+/tools/go-dl/
+/tools/pylib/
+
+# Port: downloads, build trees, images, device blobs
+/oneplus-instantnoodle/.git.port-init/
+/oneplus-instantnoodle/ota/
+/oneplus-instantnoodle/out/
+/oneplus-instantnoodle/workdir/
+/oneplus-instantnoodle/build/
+/oneplus-instantnoodle/prebuilt/
+# Debug image only: your own SSH public key goes here (not published)
+/oneplus-instantnoodle/overlay-debug/system/usr/share/instantnoodle-debug/authorized_keys/
+# Generated into the overlay by deskshell/install.sh, deskstream/install.sh
+# and pushfix/build.sh (sources are in those directories)
+/oneplus-instantnoodle/overlay/system/usr/lib/aarch64-linux-gnu/
+/oneplus-instantnoodle/overlay/system/usr/libexec/deskshell/
+/oneplus-instantnoodle/overlay/system/usr/libexec/deskstream/
+/oneplus-instantnoodle/overlay/system/usr/lib/lomiri-push-service/
+/oneplus-instantnoodle/overlay/system/usr/share/deskshell/
+/oneplus-instantnoodle/overlay/system/usr/share/deskstream/
+/oneplus-instantnoodle/overlay/system/usr/share/lomiri-system-settings/
+/oneplus-instantnoodle/overlay/system/usr/share/lomiri-messaging-app/
+/oneplus-instantnoodle/overlay/system/usr/lib/systemd/system/deskstream.service
+/oneplus-instantnoodle/overlay/system/usr/lib/systemd/system/multi-user.target.wants/deskstream.service
+/oneplus-instantnoodle/overlay/system/usr/lib/systemd/user/

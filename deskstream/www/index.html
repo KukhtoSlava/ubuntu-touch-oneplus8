@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Phone desktop</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="login" hidden>
+  <section class="card">
+    <h1>Phone desktop</h1>
+    <div id="pair-start">
+      <p>This browser is not trusted yet. Ask the phone for access, then
+         tap <b>Allow</b> in the notification on the phone.</p>
+      <label for="device-name">Name of this device</label>
+      <input id="device-name" maxlength="40" autocomplete="off">
+      <button id="pair-button" type="button">Ask the phone</button>
+    </div>
+    <div id="pair-wait" hidden>
+      <p>Check the phone. The notification shows this code:</p>
+      <p id="pair-code" aria-live="polite"></p>
+      <p class="hint">Waiting for an answer…</p>
+      <button id="pair-cancel" type="button" class="secondary">Cancel</button>
+    </div>
+    <p id="login-error" role="alert"></p>
+  </section>
+</main>
+
+<div id="desk" hidden>
+  <canvas id="screen" tabindex="0" aria-label="Phone desktop"></canvas>
+  <div id="notice" role="status" hidden></div>
+  <div id="bar">
+    <span id="status">connecting…</span>
+    <button id="kbd" title="On-screen keyboard" hidden>⌨</button>
+    <button id="sound" title="Sound">🔊</button>
+    <button id="full" title="Full screen">⛶</button>
+  </div>
+  <textarea id="ime" autocapitalize="off" autocomplete="off" spellcheck="false"
+            aria-hidden="true"></textarea>
+</div>
+
+<main id="unsupported" hidden>
+  <h1>This browser cannot show the desktop</h1>
+  <p>It needs WebCodecs (H.264 decoding): a current Chrome, Edge, Firefox
+     or Safari 17 and newer.</p>
+</main>
+<script src="keymap.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

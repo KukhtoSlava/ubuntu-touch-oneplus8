@@ -1,0 +1,8 @@
+# time_daemon restores the clock from the modem's ATS files and overwrites
+# whatever timekeeper and systemd-timesyncd set, so keep it from starting.
+# init.qcom.rc defines the service too and is parsed first, hence the override.
+# Nothing here waits on a time property, so no stanza has to fake one.
+service time_daemon /vendor/bin/time_daemon_HALIUM_DISABLED
+    disabled
+    oneshot
+    override

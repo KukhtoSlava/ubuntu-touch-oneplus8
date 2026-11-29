@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(deskshell CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(Qt5 REQUIRED COMPONENTS Core Gui Qml Quick)
+add_executable(deskshell main.cpp)
+target_link_libraries(deskshell Qt5::Core Qt5::Gui Qt5::Qml Qt5::Quick EGL GLESv2)

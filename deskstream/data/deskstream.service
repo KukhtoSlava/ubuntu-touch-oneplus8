@@ -1,0 +1,23 @@
+[Unit]
+Description=Phone desktop in a browser (deskstream)
+Documentation=file:///usr/share/deskstream/README.md
+After=lightdm.service network.target
+Wants=lightdm.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/deskstream/deskstream
+# Android graphics libraries loaded through libhybris need more static TLS.
+Environment=GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096000
+# /var/lib is read-only on Ubuntu Touch; /userdata persists.
+Environment=DESKSTREAM_STATE=/userdata/system-data/var/lib/deskstream
+ExecStartPre=/bin/mkdir -p -m 0700 /userdata/system-data/var/lib/deskstream
+RuntimeDirectory=deskstream
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=3
+# Idle most of the time; keep it away from the phone UI when busy.
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

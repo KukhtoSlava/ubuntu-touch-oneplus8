@@ -1,0 +1,48 @@
+diff --git a/bus/connectivity/webchecker.go b/bus/connectivity/webchecker.go
+index ce2527b0..fa3136a3 100644
+--- a/bus/connectivity/webchecker.go
++++ b/bus/connectivity/webchecker.go
+@@ -63,6 +63,9 @@ func NewWebchecker(url, targetMD5, targetMatch string, timeout time.Duration, lo
+ 			// set correctly on startup
+ 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+ 			TLSHandshakeTimeout: timeout,
++			// One check every 10 min: no idle connection kept (its
++			// TCP keep-alive would wake a sleeping phone).
++			DisableKeepAlives: true,
+ 		},
+ 	}
+ 	return &webchecker{log, url, targetMD5, targetMatch, cli}
+diff --git a/client/gethosts/gethost.go b/client/gethosts/gethost.go
+index 681cffa1..01bfdd82 100644
+--- a/client/gethosts/gethost.go
++++ b/client/gethosts/gethost.go
+@@ -42,7 +42,9 @@ func New(deviceId, endpointUrl string, timeout time.Duration) *GetHost {
+ 		hash:        fmt.Sprintf("%x", hash),
+ 		endpointUrl: endpointUrl,
+ 		cli: &http.Client{
+-			Transport: &http.Transport{TLSHandshakeTimeout: timeout},
++			// One request every 12 h: no idle connection kept (its
++			// TCP keep-alive would wake a sleeping phone).
++			Transport: &http.Transport{TLSHandshakeTimeout: timeout, DisableKeepAlives: true},
+ 			Timeout:   timeout,
+ 		},
+ 	}
+diff --git a/client/session/session.go b/client/session/session.go
+index 7f933657..9b437384 100644
+--- a/client/session/session.go
++++ b/client/session/session.go
+@@ -405,7 +405,13 @@ func (sess *clientSession) connect() error {
+ 			return fmt.Errorf("connect: %s", err)
+ 		}
+ 		sess.Log.Debugf("trying to connect to: %v", host)
+-		conn, err = net.DialTimeout("tcp", host, sess.ConnectTimeout)
++		// TCP keep-alive every 15 minutes, not Go's default 15 seconds:
++		// each probe's reply wakes a sleeping phone (Wi-Fi wake-on-LAN
++		// for unicast TCP), ~240 times an hour. A dead connection is
++		// found by the protocol's own pings anyway (the read deadline
++		// in run(): pingInterval + ExchangeTimeout).
++		dialer := net.Dialer{Timeout: sess.ConnectTimeout, KeepAlive: 15 * time.Minute}
++		conn, err = dialer.Dial("tcp", host)
+ 		if err == nil {
+ 			break
+ 		}

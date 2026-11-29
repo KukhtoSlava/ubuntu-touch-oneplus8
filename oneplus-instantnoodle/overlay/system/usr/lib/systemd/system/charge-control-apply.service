@@ -1,0 +1,7 @@
+[Unit]
+Description=Apply battery charging settings
+After=charge-control.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/instantnoodle/charge-control

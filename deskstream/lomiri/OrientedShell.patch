@@ -1,0 +1,174 @@
+--- orig/OrientedShell.qml	2026-11-23 14:56:11.977722582 +0100
++++ new/OrientedShell.qml	2026-11-24 13:21:54.147492425 +0100
+@@ -26,6 +26,7 @@
+ import "Rotation"
+ // Workaround https://bugs.launchpad.net/lomiri/+source/lomiri/+bug/1473471
+ import Lomiri.Components 1.3
++import QtMir.Application 0.1 as QtMirApplication
+ 
+ Item {
+     id: root
+@@ -46,6 +47,11 @@
+ 
+     onWidthChanged: calculateUsageMode();
+     property var overrideDeviceName: Screens.count > 1 ? "desktop" : false
++    // instantnoodle: fixed usage scenario for this screen ("phone",
++    // "tablet" or "desktop"), independent of the global usage mode. Set by
++    // ShellScreen when the device panel and a virtual desktop run side by
++    // side; empty keeps the stock behaviour.
++    property string forcedUsageScenario: ""
+ 
+     DeviceConfiguration {
+         id: _deviceConfiguration
+@@ -111,10 +117,36 @@
+         deviceFilter: InputInfo.TouchScreen
+     }
+ 
++    // instantnoodle: deskstream's uinput devices ("deskstream-*") drive the
++    // remote desktop only; the phone screen must not treat them as attached
++    // hardware (that would hide its on-screen keyboard).
++    readonly property bool handheldScreen: forcedUsageScenario === "phone" ||
++                                           forcedUsageScenario === "tablet"
++    LomiriSortFilterProxyModel {
++        id: localMiceProxy
++        model: miceModel
++    }
++    LomiriSortFilterProxyModel {
++        id: localKeyboardsProxy
++        model: keyboardsModel
++    }
++    function countLocalDevices(proxy) {
++        var n = 0;
++        for (var i = 0; i < proxy.count; i++) {
++            var device = proxy.get(i);
++            if (!device || !device.name || device.name.indexOf("deskstream") !== 0)
++                n++;
++        }
++        return n;
++    }
++    readonly property int localMiceCount: countLocalDevices(localMiceProxy) + 0 * localMiceProxy.count
++    readonly property int localKeyboardsCount: countLocalDevices(localKeyboardsProxy) + 0 * localKeyboardsProxy.count
++
+     Binding {
+         target: QuickUtils
++        when: root.forcedUsageScenario !== "desktop"
+         property: "keyboardAttached"
+-        value: keyboardsModel.count > 0
++        value: root.handheldScreen ? root.localKeyboardsCount > 0 : keyboardsModel.count > 0
+         restoreMode: Binding.RestoreBinding
+     }
+ 
+@@ -122,6 +154,10 @@
+     onPointerInputDevicesChanged: calculateUsageMode()
+ 
+     function calculateUsageMode() {
++        // A fixed scenario must not flip the global setting the other
++        // screens follow.
++        if (forcedUsageScenario !== "")
++            return;
+         if (lomiriSettings.usageMode === undefined)
+             return; // gsettings isn't loaded yet, we'll try again in Component.onCompleted
+ 
+@@ -191,6 +227,7 @@
+         }
+     }
+     Component.onCompleted: {
++        adoptWindowsTimer.restart();
+         if (orientationLocked) {
+             orientation = orientationLock.savedOrientation;
+         }
+@@ -199,10 +236,47 @@
+ 
+         // We need to manually update this on startup as the binding
+         // below doesn't seem to have any effect at that stage
+-        oskSettings.disableHeight = !shell.oskEnabled || shell.usageScenario == "desktop"
++        if (root.forcedUsageScenario !== "desktop")
++            oskSettings.disableHeight = !shell.oskEnabled || shell.usageScenario == "desktop"
+     }
+ 
++    // instantnoodle: when the streamed desktop (a virtual output) goes away,
++    // qtmir recreates the screens and Lomiri destroys their workspaces; the
++    // windows that lived there end up in no workspace and the apps can no
++    // longer be shown or touched. Once only one screen is left, gather every
++    // app window on it.
++    function adoptAllWindows() {
++        if (Screens.count !== 1 || !root.screen || !root.screen.currentWorkspace)
++            return;
++        var target = root.screen.currentWorkspace;
++        var apps = QtMirApplication.ApplicationManager;
++        for (var i = 0; i < apps.count; i++) {
++            var app = apps.get(i);
++            if (!app || !app.surfaceList)
++                continue;
++            for (var j = 0; j < app.surfaceList.count; j++) {
++                var surface = app.surfaceList.get(j);
++                if (surface)
++                    WorkspaceManager.moveSurfaceToWorkspace(surface, target);
++            }
++        }
++    }
++    Timer {
++        id: adoptWindowsTimer
++        interval: 800
++        onTriggered: root.adoptAllWindows()
++    }
++    Connections {
++        target: Screens
++        function onCountChanged() { adoptWindowsTimer.restart(); }
++    }
+     Component.onDestruction: {
++        // instantnoodle: ShellScreen swaps the shell of a screen that stays
++        // (phone shell <-> stock shell when the desktop comes and goes).
++        // Its workspaces must survive for the next shell; only a screen
++        // that is really gone takes them along.
++        if (!root.screen || Screens.indexOf(root.screen) >= 0)
++            return;
+         const from_workspaces = root.screen.workspaces;
+         const from_workspaces_size = from_workspaces.count;
+         for (var i = 0; i < from_workspaces_size; i++) {
+@@ -218,6 +292,7 @@
+ 
+     Binding {
+         target: oskSettings
++        when: root.forcedUsageScenario !== "desktop"
+         restoreMode: Binding.RestoreBinding
+         property: "disableHeight"
+         value: !shell.oskEnabled || shell.usageScenario == "desktop"
+@@ -225,6 +300,7 @@
+ 
+     Binding {
+         target: lomiriSettings
++        when: root.forcedUsageScenario !== "desktop"
+         restoreMode: Binding.RestoreBinding
+         property: "oskSwitchVisible"
+         value: shell.hasKeyboard
+@@ -304,12 +380,15 @@
+         nativeWidth: root.width
+         nativeHeight: root.height
+         mode: applicationArguments.mode
+-        hasMouse: pointerInputDevices > 0
+-        hasKeyboard: keyboardsModel.count > 0
++        hasMouse: root.handheldScreen ? root.localMiceCount + touchPadModel.count > 0
++                                      : pointerInputDevices > 0
++        hasKeyboard: root.handheldScreen ? root.localKeyboardsCount > 0
++                                         : keyboardsModel.count > 0
+         hasTouchscreen: touchScreensModel.count > 0
+         supportsMultiColorLed: deviceConfiguration.supportsMultiColorLed
+         lightIndicators: root.lightIndicators
+-        oskEnabled: (!hasKeyboard && Screens.count === 1) ||
++        oskEnabled: (!hasKeyboard && (Screens.count === 1 || root.forcedUsageScenario === "phone"
++                                       || root.forcedUsageScenario === "tablet")) ||
+                     lomiriSettings.alwaysShowOsk || forceOSKEnabled
+ 
+         // Multiscreen support: in addition to judging by the device type, go by the screen type.
+@@ -319,7 +398,9 @@
+         // - tablet + external monitor: dual-screen desktop
+         // - desktop: Has all the bells and whistles of a fully fledged PC/laptop shell
+         usageScenario: {
+-            if (lomiriSettings.usageMode === "Windowed") {
++            if (root.forcedUsageScenario !== "") {
++                return root.forcedUsageScenario;
++            } else if (lomiriSettings.usageMode === "Windowed") {
+                 return "desktop";
+             } else if (deviceConfiguration.category === "phone") {
+                 return "phone";

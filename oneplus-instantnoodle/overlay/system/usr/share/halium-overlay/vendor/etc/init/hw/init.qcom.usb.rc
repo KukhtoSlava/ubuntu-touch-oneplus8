@@ -1,0 +1,11 @@
+# Neutered for UBports usb-moded.
+#
+# The stock vendor init.qcom.usb.rc (~1970 lines) builds the USB gadget in
+# configfs (g1/g2 with all functions) and binds the UDC per sys.usb.config.
+# That conflicts with usb-moded, whose configurator owns g1/configs/c.1 and the
+# UDC (the vendor's g1 leaves usb-moded's `mkdir c.1` failing with EBUSY).
+# Removing the gadget setup lets usb-moded create and manage a clean gadget.
+# Keep only the configfs mount.
+
+on post-fs-data
+    mount configfs none /config

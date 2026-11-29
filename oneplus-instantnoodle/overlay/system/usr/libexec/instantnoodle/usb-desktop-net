@@ -1,0 +1,59 @@
+#!/bin/sh
+# Network over the USB cable for "Desktop on PC" (usb-moded mode "desktop").
+#
+# Like usb-moded's tethering script, but uses the interface of the function
+# that is actually linked into the gadget configuration: rndis.usb0 stays
+# registered after tethering and owns usb0, so the NCM function gets usb1.
+# NetworkManager's shared mode gives the computer an address (10.42.x.x,
+# the phone is .1) and the browser opens https://<phone>:8443.
+
+CONN=usb-desktop
+NMCONF=/run/NetworkManager/system-connections/$CONN.nmconnection
+CFG=/sys/kernel/config/usb_gadget/g1/configs/c.1
+
+linked_ifname() {
+    for link in "$CFG"/ncm.* "$CFG"/ecm.* "$CFG"/rndis.*; do
+        [ -L "$link" ] || continue
+        cat "$(readlink -f "$link")/ifname" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+enable() {
+    ifname=$(linked_ifname) || { echo "no USB network function linked" >&2; exit 1; }
+    cat > "$NMCONF" <<CONF
+[connection]
+id=$CONN
+uuid=6d3b5a1e-2f1c-4c8e-9a6b-$(printf '%012x' "$(cksum < /sys/class/net/$ifname/address | cut -d' ' -f1)")
+type=ethernet
+interface-name=$ifname
+autoconnect=false
+
+[ipv4]
+method=shared
+
+[ipv6]
+method=ignore
+CONF
+    chmod 0600 "$NMCONF"
+    nmcli connection reload
+    # The link comes up when the computer has bound its driver.
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        nmcli connection up id "$CONN" >/dev/null 2>&1 && exit 0
+        sleep 2
+    done
+    echo "could not bring up $ifname" >&2
+    exit 1
+}
+
+disable() {
+    nmcli connection down id "$CONN" >/dev/null 2>&1
+    rm -f "$NMCONF"
+    nmcli connection reload
+}
+
+case "$1" in
+    enable) enable ;;
+    disable) disable ;;
+    *) echo "usage: $0 enable|disable" >&2; exit 2 ;;
+esac

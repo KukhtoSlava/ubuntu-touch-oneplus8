@@ -1,0 +1,27 @@
+--- orig/MainPage.qml	2026-11-25 08:43:20.191911172 +0100
++++ new/MainPage.qml	2026-11-25 08:43:20.198911066 +0100
+@@ -471,7 +471,12 @@
+     Loader {
+         id: bottomEdgeLoader
+         asynchronous: false  // Workaround for https://github.com/ubports/messaging-app/issues/309
+-        active: !mainView.dualPanel
++        // instantnoodle: never destroy the bottom edge on a column change.
++        // It preloads Messages.qml asynchronously, and UITK's AsyncLoader
++        // cannot cancel a load still compiling: destroying it then (one ->
++        // two columns while the app starts, as on the desktop) crashed the
++        // app. The edge is switched off in two-column mode instead.
++        active: true
+         source: Qt.resolvedUrl('MessagingBottomEdge.qml')
+         onLoaded: bottomEdgeLoader.item.parent = mainPage
+     }
+--- orig/MessagingBottomEdge.qml	2026-11-25 08:43:20.191911172 +0100
++++ new/MessagingBottomEdge.qml	2026-11-25 08:43:20.198911066 +0100
+@@ -23,6 +23,8 @@
+     id: bottomEdge
+ 
+     height: parent ? parent.height : 0
++    enabled: !mainView.dualPanel
++    visible: enabled
+     hint.text: i18n.tr("+")
+     hint.visible: true
+     contentUrl: Qt.resolvedUrl("Messages.qml")

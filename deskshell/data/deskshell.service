@@ -1,0 +1,31 @@
+[Unit]
+Description=Desktop for a PC (deskshell): its own Wayland compositor, streamed by deskstream
+# Lives and dies with the phone's session (as Lomiri does); draws nothing
+# until a PC watches. It does not need Lomiri itself.
+PartOf=ubuntu-touch-session.target
+After=graphical-session-pre.target
+# A crash loop stops after 5 tries in a minute.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# Off-screen GPU rendering through libhybris; no display of its own.
+Environment=QT_QPA_PLATFORM=eglfs
+Environment=QT_QPA_EGLFS_INTEGRATION=none
+Environment=QT_QPA_EGLFS_FB=/dev/zero
+Environment=QT_QPA_EGLFS_WIDTH=1920
+Environment=QT_QPA_EGLFS_HEIGHT=1080
+Environment=QT_QPA_EGLFS_PHYSICAL_WIDTH=520
+Environment=QT_QPA_EGLFS_PHYSICAL_HEIGHT=290
+Environment=QT_QPA_EGLFS_HIDECURSOR=1
+Environment=EGL_PLATFORM=null
+Environment=QT_WAYLAND_HARDWARE_INTEGRATION=wayland-egl
+Environment=QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=wayland-egl
+Environment=GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096000
+Environment=DESKSHELL_QML=/usr/share/deskshell/qml/Desktop.qml
+ExecStart=/usr/libexec/deskshell/deskshell
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=ubuntu-touch-session.target

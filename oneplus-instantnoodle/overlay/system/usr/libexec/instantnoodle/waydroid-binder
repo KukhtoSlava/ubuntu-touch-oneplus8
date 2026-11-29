@@ -1,0 +1,32 @@
+#!/usr/bin/python3
+# Binder devices of their own for Waydroid's Android (waydroid-binder.service).
+#
+# On a Halium device Waydroid looks for /dev/anbox-{binder,hwbinder,vndbinder}:
+# the plain binder, hwbinder and vndbinder belong to the phone's own Android
+# (the Halium container). Ports usually add them to the kernel's
+# CONFIG_ANDROID_BINDER_DEVICES; our kernel has binderfs (mounted by the
+# Halium side on /dev/binderfs), where a new device is one ioctl on
+# binder-control (BINDER_CTL_ADD), so no kernel change is needed.
+import fcntl
+import os
+import struct
+import sys
+
+BINDERFS = "/dev/binderfs"
+NODES = ("anbox-binder", "anbox-hwbinder", "anbox-vndbinder")
+# _IOWR('b', 1, struct binderfs_device { char name[256]; __u32 major, minor; })
+BINDER_CTL_ADD = (3 << 30) | (264 << 16) | (ord("b") << 8) | 1
+
+if not os.path.exists(BINDERFS + "/binder-control"):
+    sys.exit("waydroid-binder: no %s/binder-control" % BINDERFS)
+with open(BINDERFS + "/binder-control", "rb") as ctl:
+    for name in NODES:
+        if not os.path.exists(os.path.join(BINDERFS, name)):
+            fcntl.ioctl(ctl.fileno(), BINDER_CTL_ADD, struct.pack("256sII", name.encode(), 0, 0))
+for name in NODES:
+    node = os.path.join(BINDERFS, name)
+    os.chmod(node, 0o666)
+    link = "/dev/" + name
+    if not os.path.lexists(link):
+        os.symlink(node, link)
+print("waydroid-binder: " + " ".join(NODES))

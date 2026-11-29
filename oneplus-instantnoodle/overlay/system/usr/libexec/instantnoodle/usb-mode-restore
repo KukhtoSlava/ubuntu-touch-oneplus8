@@ -1,0 +1,16 @@
+#!/bin/sh
+# usb-moded starts in rescue mode at boot; when that is turned off
+# (usb-rescue-mode-off.service) the gadget stays in developer_mode until the
+# cable is plugged again. Switch to the mode the configuration says (the
+# user's choice from Settings, or the default) right away.
+sleep 2  # usb-moded acts on the init-done signals asynchronously
+want=$(usb_moded_util -d 2>/dev/null | sed -n 's/.*= *//p')
+cur=$(usb_moded_util -q 2>/dev/null | sed -n 's/.*= *//p')
+echo "usb mode: current '$cur', configured '$want'"
+[ -n "$want" ] || exit 0
+case "$cur" in
+developer_mode)
+    [ "$want" = developer_mode ] || usb_moded_util -s "$want"
+    ;;
+esac
+exit 0

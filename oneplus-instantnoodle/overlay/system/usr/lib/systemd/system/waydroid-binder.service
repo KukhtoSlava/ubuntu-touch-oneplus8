@@ -1,0 +1,17 @@
+[Unit]
+Description=Binder devices for Waydroid (/dev/anbox-binder, -hwbinder, -vndbinder)
+# Waydroid on a Halium device needs binder devices of its own; ours come from
+# binderfs, which the Halium container mounts on /dev/binderfs
+# (usr/libexec/instantnoodle/waydroid-binder).
+After=lxc-android-config.service
+Wants=lxc-android-config.service
+Before=waydroid-container.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do [ -e /dev/binderfs/binder-control ] && exit 0; sleep 1; done; echo "no /dev/binderfs/binder-control"; exit 1'
+ExecStart=/usr/libexec/instantnoodle/waydroid-binder
+
+[Install]
+WantedBy=multi-user.target

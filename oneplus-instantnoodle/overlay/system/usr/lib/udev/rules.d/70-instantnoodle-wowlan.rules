@@ -1,0 +1,2 @@
+# Wake-on-WLAN for a (re)created Wi-Fi device: see /usr/libexec/instantnoodle/wlan-wowlan.
+ACTION=="add", SUBSYSTEM=="ieee80211", RUN+="/usr/libexec/instantnoodle/wlan-wowlan %k"

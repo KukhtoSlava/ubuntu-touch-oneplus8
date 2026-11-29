@@ -1,0 +1,48 @@
+--- orig/battery-PageComponent.qml	2026-11-24 11:38:42.889279449 +0100
++++ battery/PageComponent.qml	2026-11-24 12:53:30.333504481 +0100
+@@ -21,6 +21,7 @@
+ import GSettings 1.0
+ import QMenuModel 1.0
+ import QtQuick 2.12
++import Qt.labs.settings 1.0
+ import QtSystemInfo 5.0
+ import SystemSettings 1.0
+ import SystemSettings.ListItems 1.0 as SettingsListItems
+@@ -37,6 +38,13 @@
+ 
+     property alias primaryBattery: batteryBackend.primaryBattery
+ 
++    // instantnoodle: charge limit mode, see ChargingPage.qml.
++    Settings {
++        id: chargingSettings
++        fileName: "/home/phablet/.config/instantnoodle/charging.conf"
++        property string mode: "daily"
++    }
++
+     function timeDeltaString(timeDelta) {
+         var sec = timeDelta,
+             min = Math.round (timeDelta / 60),
+@@ -313,6 +321,23 @@
+                 text: i18n.tr("Show charging information on lock screen")
+             }
+ 
++            // instantnoodle: charge limit while on the cable (ChargingPage.qml).
++            SettingsListItems.SingleValueProgression {
++                objectName: "chargingMode"
++                text: i18n.tr("Charging")
++                value: chargingSettings.mode === "cable" ? i18n.tr("45–55 %, on the cable")
++                                                         : i18n.tr("Up to 80 %")
++
++                Icon {
++                    width: units.gu(2.5)
++                    height: width
++                    name: "battery-080-charging"
++                    SlotsLayout.position: SlotsLayout.First
++                }
++
++                onClicked: pageStack.addPageToNextColumn(root, Qt.resolvedUrl("ChargingPage.qml"))
++            }
++
+             SettingsItemTitle {
+                 text: i18n.tr("Ways to reduce battery use:")
+             }

@@ -1,0 +1,111 @@
+#!/bin/sh
+# Hold the battery at a charge limit while a cable is plugged in.
+#
+# At the upper limit charging is paused through the oplus charger switch:
+# the phone then runs from USB and the battery neither charges nor drains.
+# Charging resumes at the lower limit. Unplugging, "stop" or ENABLED=0 always
+# turn charging back on, so a broken config never leaves the phone uncharged.
+#
+# Modes (chosen in System Settings > Battery > Charging, stored by the phone
+# user in USERCONF; anything unexpected there means "daily"):
+#   daily   charge to 80 %, resume below 75 %
+#   cable   hold 45-55 %: for long sessions on the cable (remote desktop)
+# fullOnce=<unix time> charges to 100 % until the cable is next unplugged.
+#
+# Run by udev on every power_supply change (no argument), by
+# charge-control.path when the settings change, and by charge-control.service:
+# "start" at boot, "stop" at shutdown. After "stop" the other runs keep
+# charging on until the next "start". System defaults:
+# /etc/instantnoodle/charge-control.conf (ENABLED=0 turns it all off).
+
+# udev, the path unit and the service may run this at the same time.
+exec 9>/run/charge-control.lock
+flock 9
+
+ENABLED=1
+CONF=/etc/instantnoodle/charge-control.conf
+USERCONF=/home/phablet/.config/instantnoodle/charging.conf
+STATE=/run/charge-control.state
+# /var/lib is read-only on Ubuntu Touch; /userdata persists.
+VARDIR=/userdata/system-data/var/lib/instantnoodle
+STOPPED=/run/charge-control.stopped
+PLUGGED=/run/charge-control.plugged
+
+# Only ENABLED is read from the system file, and only as 0 or 1.
+if [ -r "$CONF" ] && grep -qx 'ENABLED=0' "$CONF"; then
+    ENABLED=0
+fi
+
+# The user's file is parsed, never sourced: it is written by an
+# unprivileged user and read here as root.
+mode=daily
+full_once=0
+if [ -r "$USERCONF" ]; then
+    m=$(sed -n 's/^mode=\(daily\|cable\)$/\1/p' "$USERCONF" | tail -n 1)
+    [ -n "$m" ] && mode=$m
+    f=$(sed -n 's/^fullOnce=\([0-9]\{1,12\}\)$/\1/p' "$USERCONF" | tail -n 1)
+    [ -n "$f" ] && full_once=$f
+fi
+case $mode in
+    cable) LIMIT=55; LOW=45 ;;
+    *) LIMIT=80; LOW=75 ;;
+esac
+
+case "$1" in
+    start) rm -f "$STOPPED" ;;
+    stop) touch "$STOPPED" ;;
+esac
+
+SWITCH=/sys/class/oplus_chg/battery/mmi_charging_enable
+PSY=/sys/class/power_supply
+[ -w "$SWITCH" ] || exit 0
+
+cap=$(cat "$PSY/battery/capacity" 2>/dev/null) || exit 0
+plugged=0
+for s in usb ac; do
+    [ "$(cat "$PSY/$s/online" 2>/dev/null)" = 1 ] && plugged=1
+done
+
+# Remember when the cable was last pulled: a "charge to 100 % once" asked
+# before that moment is used up. Kept across reboots.
+mkdir -p "$VARDIR"
+was_plugged=$(cat "$PLUGGED" 2>/dev/null || echo "$plugged")
+if [ "$was_plugged" = 1 ] && [ "$plugged" = 0 ]; then
+    date +%s > "$VARDIR/last-unplug"
+fi
+echo "$plugged" > "$PLUGGED"
+last_unplug=$(cat "$VARDIR/last-unplug" 2>/dev/null || echo 0)
+case $last_unplug in ''|*[!0-9]*) last_unplug=0 ;; esac
+full=0
+[ "$full_once" -gt "$last_unplug" ] && full=1
+
+cur=$(cat "$SWITCH")
+want=1
+if [ ! -e "$STOPPED" ] && [ "$ENABLED" = 1 ] && [ "$plugged" = 1 ] && [ "$full" = 0 ]; then
+    if [ "$cap" -ge "$LIMIT" ]; then
+        want=0
+    elif [ "$cur" = 0 ] && [ "$cap" -gt "$LOW" ]; then
+        want=0
+    fi
+fi
+
+if [ "$cur" != "$want" ]; then
+    echo "$want" > "$SWITCH"
+    logger -t charge-control "battery $cap%, plugged $plugged, mode $mode, full $full: charging $want"
+fi
+
+# For the settings page (world-readable, no secrets).
+enabled=$ENABLED
+[ -e "$STOPPED" ] && enabled=0
+cat > "$STATE.new" <<EOF
+mode=$mode
+limit=$LIMIT
+low=$LOW
+enabled=$enabled
+plugged=$plugged
+charging=$want
+fullOnce=$full
+capacity=$cap
+EOF
+chmod 644 "$STATE.new"
+mv "$STATE.new" "$STATE"

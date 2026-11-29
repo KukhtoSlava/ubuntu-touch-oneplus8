@@ -1,0 +1,3180 @@
+diff --git a/drivers/input/oplus_fp_drivers/goodix_optical_fp/gf_spi.c b/drivers/input/oplus_fp_drivers/goodix_optical_fp/gf_spi.c
+index 08550e321..8ec9e1834 100644
+--- a/drivers/input/oplus_fp_drivers/goodix_optical_fp/gf_spi.c
++++ b/drivers/input/oplus_fp_drivers/goodix_optical_fp/gf_spi.c
+@@ -359,6 +359,44 @@ static void gf_auto_send_touchup(void)
+     gf_opticalfp_irq_handler(&tp_info);
+ }
+ 
++/*
++ * Halium: on Android SystemUI draws the UDFPS icon on touch and calls the
++ * fingerprint HAL's onFingerDown, which sets fp_press. Nothing does that
++ * here, so follow the touch panel: finger down in the sensor area -> fp_press
++ * (the display draws the sensor spot and sends UI ready), up -> release.
++ *
++ * The Goodix HAL keeps the panel's fingerprint mode on after an enrollment
++ * has finished, so a touch alone does not mean anyone waits for a finger.
++ * A waiting HAL answers TP_TOUCHDOWN within a few ms by enabling the SPI
++ * clock; only then is the spot drawn. If it stays silent, the HAL is idle:
++ * no spot, and the enroll HBM session is ended.
++ */
++#define HALIUM_HAL_WAIT_MS 150
++extern int oplus_display_panel_notify_fp_press(void *data);
++extern void halium_udfps_activity(void);
++extern void halium_udfps_session(bool on);
++static int halium_udfps_down;      /* finger in the sensor area */
++static int halium_udfps_hal_wait;  /* down, HAL has not reacted yet */
++
++static void halium_udfps_work_fn(struct work_struct *work)
++{
++    uint32_t v = READ_ONCE(halium_udfps_down) && !READ_ONCE(halium_udfps_hal_wait);
++
++    if (v)
++        halium_udfps_activity();
++    oplus_display_panel_notify_fp_press(&v);
++}
++static DECLARE_WORK(halium_udfps_work, halium_udfps_work_fn);
++
++static void halium_udfps_idle_fn(struct work_struct *work)
++{
++    if (xchg(&halium_udfps_hal_wait, 0)) {
++        pr_info("%s: HAL idle, no UDFPS spot\n", __func__);
++        halium_udfps_session(false);
++    }
++}
++static DECLARE_DELAYED_WORK(halium_udfps_idle_work, halium_udfps_idle_fn);
++
+ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+     struct gf_dev *gf_dev = &gf;
+@@ -435,6 +473,11 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+             gf_kernel_key_input(gf_dev, &gf_key);
+             break;
+         case GF_IOC_ENABLE_SPI_CLK:
++            /* Halium: the HAL reacts to a touch, draw the UDFPS spot */
++            if (xchg(&halium_udfps_hal_wait, 0)) {
++                cancel_delayed_work(&halium_udfps_idle_work);
++                schedule_work(&halium_udfps_work);
++            }
+             pr_debug("%s GF_IOC_ENABLE_SPI_CLK\n",  __func__);
+ #ifdef AP_CONTROL_CLK
+             gfspi_ioctl_clk_enable(gf_dev);
+@@ -722,6 +765,7 @@ static struct notifier_block goodix_noti_block = {
+     .notifier_call = goodix_fb_state_chg_callback,
+ };
+ 
++
+ static int gf_opticalfp_irq_handler(struct fp_underscreen_info *tp_info)
+ {
+     char msg = 0;
+@@ -731,11 +775,18 @@ static int gf_opticalfp_irq_handler(struct fp_underscreen_info *tp_info)
+     }
+     wake_lock_timeout(&fp_wakelock, msecs_to_jiffies(WAKELOCK_HOLD_TIME));
+     if (1 == tp_info->touch_state) {
++        WRITE_ONCE(halium_udfps_down, 1);
++        WRITE_ONCE(halium_udfps_hal_wait, 1);
++        schedule_delayed_work(&halium_udfps_idle_work, msecs_to_jiffies(HALIUM_HAL_WAIT_MS));
+         msg = GF_NET_EVENT_TP_TOUCHDOWN;
+         sendnlmsg(&msg);
+         lasttouchmode = tp_info->touch_state;
+         send_fingerprint_message(E_FP_TP, tp_info->touch_state, tp_info, sizeof(struct fp_underscreen_info));
+     } else {
++        WRITE_ONCE(halium_udfps_down, 0);
++        WRITE_ONCE(halium_udfps_hal_wait, 0);
++        cancel_delayed_work(&halium_udfps_idle_work);
++        schedule_work(&halium_udfps_work);
+         msg = GF_NET_EVENT_TP_TOUCHUP;
+         sendnlmsg(&msg);
+         send_fingerprint_message(E_FP_TP, tp_info->touch_state, tp_info, sizeof(struct fp_underscreen_info));
+diff --git a/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c b/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
+index ec039d4e6..30537ef81 100644
+--- a/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
++++ b/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
+@@ -5689,6 +5689,9 @@ static const struct file_operations tp_fd_enable_fops = {
+ 	.owner = THIS_MODULE,
+ };
+ 
++/* Halium: HBM for the UDFPS session, see oplus_onscreenfingerprint.c */
++extern void halium_udfps_session(bool on);
++
+ // write function of /proc/touchpanel/fp_enable
+ static ssize_t proc_fp_enable_write(struct file *file, const char __user *buffer, size_t count, loff_t *ppos)
+ {
+@@ -5713,6 +5716,11 @@ static ssize_t proc_fp_enable_write(struct file *file, const char __user *buffer
+ 	}
+ 
+ 	TPD_DETAIL("%s value: %d, fp_enable :%d\n", __func__, value, ts->fp_enable);
++	/*
++	 * Halium: every enroll/authenticate start or stop of the Goodix HAL,
++	 * also when the mode is already on (it stays on after an enrollment).
++	 */
++	halium_udfps_session(!!value);
+ 	if (value == ts->fp_enable) {
+ 		return count;
+ 	}
+diff --git a/drivers/soc/oplus/sensor/Kconfig b/drivers/soc/oplus/sensor/Kconfig
+index 2f65141f6..d38626285 100644
+--- a/drivers/soc/oplus/sensor/Kconfig
++++ b/drivers/soc/oplus/sensor/Kconfig
+@@ -4,10 +4,11 @@ config OPLUS_FEATURE_SENSOR_CFG
+ 	help
+ 	  To compile this driver as a module, set M in kernel build config
+ 	  module will be called oplus_sensor.
++
+ config SSC_INTERACTIVE
+-    tristate "config ssc interactive"
+-    help
+-        define this config to send lcd info to slpi
++	tristate "config ssc interactive"
++	help
++	  define this config to send lcd info to slpi
+ 
+ config OPLUS_SENSOR_FB_QC
+ 	tristate "sensor feedback config for qcom"
+diff --git a/drivers/soc/oplus/sensor/oplus_pad_als_info.c b/drivers/soc/oplus/sensor/oplus_pad_als_info.c
+index d2b5b9d0e..ce97740a0 100644
+--- a/drivers/soc/oplus/sensor/oplus_pad_als_info.c
++++ b/drivers/soc/oplus/sensor/oplus_pad_als_info.c
+@@ -21,525 +21,522 @@
+ 
+ extern struct proc_dir_entry *sensor_proc_dir;
+ struct oplus_pad_als_data {
+-    char red_max_lux[PAD_ALS_NODE_LEN];
+-    char green_max_lux[PAD_ALS_NODE_LEN];
+-    char blue_max_lux[PAD_ALS_NODE_LEN];
+-    char white_max_lux[PAD_ALS_NODE_LEN];
+-    char cali_coe[PAD_ALS_NODE_LEN];
+-    char row_coe[PAD_ALS_NODE_LEN];
+-
+-    struct proc_dir_entry       *proc_pad_als;
++	char red_max_lux[PAD_ALS_NODE_LEN];
++	char green_max_lux[PAD_ALS_NODE_LEN];
++	char blue_max_lux[PAD_ALS_NODE_LEN];
++	char white_max_lux[PAD_ALS_NODE_LEN];
++	char cali_coe[PAD_ALS_NODE_LEN];
++	char row_coe[PAD_ALS_NODE_LEN];
++
++	struct proc_dir_entry *proc_pad_als;
+ };
+ static struct oplus_pad_als_data *gdata = NULL;
+ 
+ static ssize_t red_max_lux_read_proc(struct file *file, char __user *buf,
+-    size_t count, loff_t *off)
++				     size_t count, loff_t *off)
+ {
+-    char page[256] = {0};
+-    int len = 0;
++	char page[256] = { 0 };
++	int len = 0;
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    len = sprintf(page, "%s", gdata->red_max_lux);
++	len = sprintf(page, "%s", gdata->red_max_lux);
+ 
+-    if (len > *off) {
+-        len -= *off;
+-    } else {
+-        len = 0;
+-    }
++	if (len > *off) {
++		len -= *off;
++	} else {
++		len = 0;
++	}
+ 
+-    if (copy_to_user(buf, page, (len < count ? len : count))) {
+-        return -EFAULT;
+-    }
++	if (copy_to_user(buf, page, (len < count ? len : count))) {
++		return -EFAULT;
++	}
+ 
+-    *off += len < count ? len : count;
+-    return (len < count ? len : count);
++	*off += len < count ? len : count;
++	return (len < count ? len : count);
+ }
+ static ssize_t red_max_lux_write_proc(struct file *file, const char __user *buf,
+-    size_t count, loff_t *off)
++				      size_t count, loff_t *off)
+ 
+ {
+-    char page[256] = {0};
++	char page[256] = { 0 };
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
++	if (count > 256) {
++		count = 256;
++	}
+ 
+-    if (count > 256) {
+-        count = 256;
+-    }
++	if (count > *off) {
++		count -= *off;
++	} else {
++		count = 0;
++	}
+ 
+-    if (count > *off) {
+-        count -= *off;
+-    } else {
+-        count = 0;
+-    }
++	if (copy_from_user(page, buf, count)) {
++		return -EFAULT;
++	}
+ 
+-    if (copy_from_user(page, buf, count)) {
+-        return -EFAULT;
+-    }
++	*off += count;
+ 
+-    *off += count;
++	strncpy(gdata->red_max_lux, page, PAD_ALS_NODE_LEN);
+ 
+-    strncpy(gdata->red_max_lux, page, PAD_ALS_NODE_LEN);
+-
+-    return count;
++	return count;
+ }
+ 
+ static ssize_t white_max_lux_read_proc(struct file *file, char __user *buf,
+-    size_t count, loff_t *off)
++				       size_t count, loff_t *off)
+ {
+-    char page[256] = {0};
+-    int len = 0;
++	char page[256] = { 0 };
++	int len = 0;
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    len = sprintf(page, "%s", gdata->white_max_lux);
++	len = sprintf(page, "%s", gdata->white_max_lux);
+ 
+-    if (len > *off) {
+-        len -= *off;
+-    } else {
+-        len = 0;
+-    }
++	if (len > *off) {
++		len -= *off;
++	} else {
++		len = 0;
++	}
+ 
+-    if (copy_to_user(buf, page, (len < count ? len : count))) {
+-        return -EFAULT;
+-    }
++	if (copy_to_user(buf, page, (len < count ? len : count))) {
++		return -EFAULT;
++	}
+ 
+-    *off += len < count ? len : count;
+-    return (len < count ? len : count);
++	*off += len < count ? len : count;
++	return (len < count ? len : count);
+ }
+-static ssize_t white_max_lux_write_proc(struct file *file, const char __user *buf,
+-    size_t count, loff_t *off)
++static ssize_t white_max_lux_write_proc(struct file *file,
++					const char __user *buf, size_t count,
++					loff_t *off)
+ 
+ {
+-    char page[256] = {0};
+-
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	char page[256] = { 0 };
+ 
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    if (count > 256) {
+-        count = 256;
+-    }
++	if (count > 256) {
++		count = 256;
++	}
+ 
+-    if (count > *off) {
+-        count -= *off;
+-    } else {
+-        count = 0;
+-    }
++	if (count > *off) {
++		count -= *off;
++	} else {
++		count = 0;
++	}
+ 
+-    if (copy_from_user(page, buf, count)) {
+-        return -EFAULT;
+-    }
++	if (copy_from_user(page, buf, count)) {
++		return -EFAULT;
++	}
+ 
+-    *off += count;
++	*off += count;
+ 
+-    strncpy(gdata->white_max_lux, page, PAD_ALS_NODE_LEN);
++	strncpy(gdata->white_max_lux, page, PAD_ALS_NODE_LEN);
+ 
+-    return count;
++	return count;
+ }
+ 
+ static ssize_t blue_max_lux_read_proc(struct file *file, char __user *buf,
+-    size_t count, loff_t *off)
++				      size_t count, loff_t *off)
+ {
+-    char page[256] = {0};
+-    int len = 0;
++	char page[256] = { 0 };
++	int len = 0;
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    len = sprintf(page, "%s", gdata->blue_max_lux);
++	len = sprintf(page, "%s", gdata->blue_max_lux);
+ 
+-    if (len > *off) {
+-        len -= *off;
+-    } else {
+-        len = 0;
+-    }
++	if (len > *off) {
++		len -= *off;
++	} else {
++		len = 0;
++	}
+ 
+-    if (copy_to_user(buf, page, (len < count ? len : count))) {
+-        return -EFAULT;
+-    }
++	if (copy_to_user(buf, page, (len < count ? len : count))) {
++		return -EFAULT;
++	}
+ 
+-    *off += len < count ? len : count;
+-    return (len < count ? len : count);
++	*off += len < count ? len : count;
++	return (len < count ? len : count);
+ }
+-static ssize_t blue_max_lux_write_proc(struct file *file, const char __user *buf,
+-    size_t count, loff_t *off)
++static ssize_t blue_max_lux_write_proc(struct file *file,
++				       const char __user *buf, size_t count,
++				       loff_t *off)
+ 
+ {
+-    char page[256] = {0};
+-
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	char page[256] = { 0 };
+ 
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    if (count > 256) {
+-        count = 256;
+-    }
++	if (count > 256) {
++		count = 256;
++	}
+ 
+-    if (count > *off) {
+-        count -= *off;
+-    } else {
+-        count = 0;
+-    }
++	if (count > *off) {
++		count -= *off;
++	} else {
++		count = 0;
++	}
+ 
+-    if (copy_from_user(page, buf, count)) {
+-        return -EFAULT;
+-    }
++	if (copy_from_user(page, buf, count)) {
++		return -EFAULT;
++	}
+ 
+-    *off += count;
++	*off += count;
+ 
+-    strncpy(gdata->blue_max_lux, page, PAD_ALS_NODE_LEN);
++	strncpy(gdata->blue_max_lux, page, PAD_ALS_NODE_LEN);
+ 
+-    return count;
++	return count;
+ }
+ 
+ static ssize_t green_max_lux_read_proc(struct file *file, char __user *buf,
+-    size_t count, loff_t *off)
++				       size_t count, loff_t *off)
+ {
+-    char page[256] = {0};
+-    int len = 0;
++	char page[256] = { 0 };
++	int len = 0;
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    len = sprintf(page, "%s", gdata->green_max_lux);
++	len = sprintf(page, "%s", gdata->green_max_lux);
+ 
+-    if (len > *off) {
+-        len -= *off;
+-    } else {
+-        len = 0;
+-    }
++	if (len > *off) {
++		len -= *off;
++	} else {
++		len = 0;
++	}
+ 
+-    if (copy_to_user(buf, page, (len < count ? len : count))) {
+-        return -EFAULT;
+-    }
++	if (copy_to_user(buf, page, (len < count ? len : count))) {
++		return -EFAULT;
++	}
+ 
+-    *off += len < count ? len : count;
+-    return (len < count ? len : count);
++	*off += len < count ? len : count;
++	return (len < count ? len : count);
+ }
+-static ssize_t green_max_lux_write_proc(struct file *file, const char __user *buf,
+-    size_t count, loff_t *off)
++static ssize_t green_max_lux_write_proc(struct file *file,
++					const char __user *buf, size_t count,
++					loff_t *off)
+ 
+ {
+-    char page[256] = {0};
++	char page[256] = { 0 };
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
++	if (count > 256) {
++		count = 256;
++	}
+ 
+-    if (count > 256) {
+-        count = 256;
+-    }
++	if (count > *off) {
++		count -= *off;
++	} else {
++		count = 0;
++	}
+ 
+-    if (count > *off) {
+-        count -= *off;
+-    } else {
+-        count = 0;
+-    }
++	if (copy_from_user(page, buf, count)) {
++		return -EFAULT;
++	}
+ 
+-    if (copy_from_user(page, buf, count)) {
+-        return -EFAULT;
+-    }
++	*off += count;
+ 
+-    *off += count;
++	strncpy(gdata->green_max_lux, page, PAD_ALS_NODE_LEN);
+ 
+-    strncpy(gdata->green_max_lux, page, PAD_ALS_NODE_LEN);
+-
+-    return count;
++	return count;
+ }
+ 
+ static ssize_t cali_coe_read_proc(struct file *file, char __user *buf,
+-    size_t count, loff_t *off)
++				  size_t count, loff_t *off)
+ {
+-    char page[256] = {0};
+-    int len = 0;
++	char page[256] = { 0 };
++	int len = 0;
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    len = sprintf(page, "%s", gdata->cali_coe);
++	len = sprintf(page, "%s", gdata->cali_coe);
+ 
+-    if (len > *off) {
+-        len -= *off;
+-    } else {
+-        len = 0;
+-    }
++	if (len > *off) {
++		len -= *off;
++	} else {
++		len = 0;
++	}
+ 
+-    if (copy_to_user(buf, page, (len < count ? len : count))) {
+-        return -EFAULT;
+-    }
++	if (copy_to_user(buf, page, (len < count ? len : count))) {
++		return -EFAULT;
++	}
+ 
+-    *off += len < count ? len : count;
+-    return (len < count ? len : count);
++	*off += len < count ? len : count;
++	return (len < count ? len : count);
+ }
+ static ssize_t cali_coe_write_proc(struct file *file, const char __user *buf,
+-    size_t count, loff_t *off)
++				   size_t count, loff_t *off)
+ 
+ {
+-    char page[256] = {0};
+-
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	char page[256] = { 0 };
+ 
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    if (count > 256) {
+-        count = 256;
+-    }
++	if (count > 256) {
++		count = 256;
++	}
+ 
+-    if (count > *off) {
+-        count -= *off;
+-    } else {
+-        count = 0;
+-    }
++	if (count > *off) {
++		count -= *off;
++	} else {
++		count = 0;
++	}
+ 
+-    if (copy_from_user(page, buf, count)) {
+-        return -EFAULT;
+-    }
++	if (copy_from_user(page, buf, count)) {
++		return -EFAULT;
++	}
+ 
+-    *off += count;
++	*off += count;
+ 
+-    strncpy(gdata->cali_coe, page, PAD_ALS_NODE_LEN);
++	strncpy(gdata->cali_coe, page, PAD_ALS_NODE_LEN);
+ 
+-    return count;
++	return count;
+ }
+ 
+ static ssize_t row_coe_read_proc(struct file *file, char __user *buf,
+-    size_t count, loff_t *off)
++				 size_t count, loff_t *off)
+ {
+-    char page[256] = {0};
+-    int len = 0;
++	char page[256] = { 0 };
++	int len = 0;
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    len = sprintf(page, "%s", gdata->row_coe);
++	len = sprintf(page, "%s", gdata->row_coe);
+ 
+-    if (len > *off) {
+-        len -= *off;
+-    } else {
+-        len = 0;
+-    }
++	if (len > *off) {
++		len -= *off;
++	} else {
++		len = 0;
++	}
+ 
+-    if (copy_to_user(buf, page, (len < count ? len : count))) {
+-        return -EFAULT;
+-    }
++	if (copy_to_user(buf, page, (len < count ? len : count))) {
++		return -EFAULT;
++	}
+ 
+-    *off += len < count ? len : count;
+-    return (len < count ? len : count);
++	*off += len < count ? len : count;
++	return (len < count ? len : count);
+ }
+ static ssize_t row_coe_write_proc(struct file *file, const char __user *buf,
+-    size_t count, loff_t *off)
++				  size_t count, loff_t *off)
+ 
+ {
+-    char page[256] = {0};
+-
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	char page[256] = { 0 };
+ 
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    if (count > 256) {
+-        count = 256;
+-    }
++	if (count > 256) {
++		count = 256;
++	}
+ 
+-    if (count > *off) {
+-        count -= *off;
+-    } else {
+-        count = 0;
+-    }
++	if (count > *off) {
++		count -= *off;
++	} else {
++		count = 0;
++	}
+ 
+-    if (copy_from_user(page, buf, count)) {
+-        return -EFAULT;
+-    }
++	if (copy_from_user(page, buf, count)) {
++		return -EFAULT;
++	}
+ 
+-    *off += count;
++	*off += count;
+ 
+-    strncpy(gdata->row_coe, page, PAD_ALS_NODE_LEN);
++	strncpy(gdata->row_coe, page, PAD_ALS_NODE_LEN);
+ 
+-    return count;
++	return count;
+ }
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
+ static const struct proc_ops row_coe_fops = {
+-        .proc_read = row_coe_read_proc,
+-        .proc_write = row_coe_write_proc,
++	.proc_read = row_coe_read_proc,
++	.proc_write = row_coe_write_proc,
+ };
+ 
+ static const struct proc_ops red_max_lux_fops = {
+-        .proc_read = red_max_lux_read_proc,
+-        .proc_write = red_max_lux_write_proc,
++	.proc_read = red_max_lux_read_proc,
++	.proc_write = red_max_lux_write_proc,
+ };
+ 
+ static const struct proc_ops white_max_lux_fops = {
+-        .proc_read = white_max_lux_read_proc,
+-        .proc_write = white_max_lux_write_proc,
++	.proc_read = white_max_lux_read_proc,
++	.proc_write = white_max_lux_write_proc,
+ };
+ 
+ static const struct proc_ops blue_max_lux_fops = {
+-        .proc_read = blue_max_lux_read_proc,
+-        .proc_write = blue_max_lux_write_proc,
++	.proc_read = blue_max_lux_read_proc,
++	.proc_write = blue_max_lux_write_proc,
+ };
+ 
+ static const struct proc_ops green_max_lux_fops = {
+-        .proc_read = green_max_lux_read_proc,
+-        .proc_write = green_max_lux_write_proc,
++	.proc_read = green_max_lux_read_proc,
++	.proc_write = green_max_lux_write_proc,
+ };
+ 
+ static const struct proc_ops cali_coe_fops = {
+-        .proc_read = cali_coe_read_proc,
+-        .proc_write = cali_coe_write_proc,
++	.proc_read = cali_coe_read_proc,
++	.proc_write = cali_coe_write_proc,
+ };
+ #else
+ static struct file_operations row_coe_fops = {
+-        .read = row_coe_read_proc,
+-        .write = row_coe_write_proc,
++	.read = row_coe_read_proc,
++	.write = row_coe_write_proc,
+ };
+ 
+ static struct file_operations red_max_lux_fops = {
+-        .read = red_max_lux_read_proc,
+-        .write = red_max_lux_write_proc,
++	.read = red_max_lux_read_proc,
++	.write = red_max_lux_write_proc,
+ };
+ 
+ static struct file_operations white_max_lux_fops = {
+-        .read = white_max_lux_read_proc,
+-        .write = white_max_lux_write_proc,
++	.read = white_max_lux_read_proc,
++	.write = white_max_lux_write_proc,
+ };
+ 
+ static struct file_operations blue_max_lux_fops = {
+-        .read = blue_max_lux_read_proc,
+-        .write = blue_max_lux_write_proc,
++	.read = blue_max_lux_read_proc,
++	.write = blue_max_lux_write_proc,
+ };
+ 
+ static struct file_operations green_max_lux_fops = {
+-        .read = green_max_lux_read_proc,
+-        .write = green_max_lux_write_proc,
++	.read = green_max_lux_read_proc,
++	.write = green_max_lux_write_proc,
+ };
+ 
+ static struct file_operations cali_coe_fops = {
+-        .read = cali_coe_read_proc,
+-        .write = cali_coe_write_proc,
++	.read = cali_coe_read_proc,
++	.write = cali_coe_write_proc,
+ };
+ #endif
+ 
+ int pad_als_data_init(void)
+ {
+-    int rc = 0;
+-    struct proc_dir_entry *pentry;
+-
+-    struct oplus_pad_als_data *data = NULL;
+-
+-    pr_info("%s call\n", __func__);
+-    if (gdata) {
+-        printk("%s:just can be call one time\n", __func__);
+-        return 0;
+-    }
+-
+-    data = kzalloc(sizeof(struct oplus_pad_als_data), GFP_KERNEL);
+-
+-    if (data == NULL) {
+-        rc = -ENOMEM;
+-        printk("%s:kzalloc fail %d\n", __func__, rc);
+-        return rc;
+-    }
+-
+-    gdata = data;
+-    strncpy(gdata->row_coe, "110 110", PAD_ALS_NODE_LEN);
+-
+-    if (gdata->proc_pad_als) {
+-        printk("proc_oplus_press has alread inited\n");
+-        return 0;
+-    }
+-
+-    //proc pad_als
+-    gdata->proc_pad_als =  proc_mkdir("pad_als", sensor_proc_dir);
+-    if (!gdata->proc_pad_als) {
+-        pr_err("can't create proc_oplus_press proc\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
+-
+-    //red_max_lux
+-    pentry = proc_create("red_max_lux", 0666, gdata->proc_pad_als,
+-            &red_max_lux_fops);
+-    if (!pentry) {
+-        pr_err("create red_max_lux proc failed.\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
+-
+-    //green_max_lux
+-    pentry = proc_create("green_max_lux", 0666, gdata->proc_pad_als,
+-            &green_max_lux_fops);
+-    if (!pentry) {
+-        pr_err("create green_max_lux proc failed.\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
+-
+-    //blue_max_lux
+-    pentry = proc_create("blue_max_lux", 0666, gdata->proc_pad_als,
+-            &blue_max_lux_fops);
+-    if (!pentry) {
+-        pr_err("create blue_max_lux proc failed.\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
+-
+-    //white_max_lux
+-    pentry = proc_create("white_max_lux", 0666, gdata->proc_pad_als,
+-            &white_max_lux_fops);
+-    if (!pentry) {
+-        pr_err("create white_max_lux proc failed.\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
+-
+-    //cali_coe
+-    pentry = proc_create("cali_coe", 0666, gdata->proc_pad_als,
+-            &cali_coe_fops);
+-    if (!pentry) {
+-        pr_err("create cali_coe proc failed.\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
+-
+-    //row_coe
+-    pentry = proc_create("row_coe", 0666, gdata->proc_pad_als,
+-            &row_coe_fops);
+-    if (!pentry) {
+-        pr_err("create row_coe proc failed.\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
++	int rc = 0;
++	struct proc_dir_entry *pentry;
++
++	struct oplus_pad_als_data *data = NULL;
++
++	pr_info("%s call\n", __func__);
++	if (gdata) {
++		printk("%s:just can be call one time\n", __func__);
++		return 0;
++	}
++
++	data = kzalloc(sizeof(struct oplus_pad_als_data), GFP_KERNEL);
++
++	if (data == NULL) {
++		rc = -ENOMEM;
++		printk("%s:kzalloc fail %d\n", __func__, rc);
++		return rc;
++	}
++
++	gdata = data;
++	strncpy(gdata->row_coe, "110 110", PAD_ALS_NODE_LEN);
++
++	if (gdata->proc_pad_als) {
++		printk("proc_oplus_press has alread inited\n");
++		return 0;
++	}
++
++	//proc pad_als
++	gdata->proc_pad_als = proc_mkdir("pad_als", sensor_proc_dir);
++	if (!gdata->proc_pad_als) {
++		pr_err("can't create proc_oplus_press proc\n");
++		rc = -EFAULT;
++		goto exit;
++	}
++
++	//red_max_lux
++	pentry = proc_create("red_max_lux", 0666, gdata->proc_pad_als,
++			     &red_max_lux_fops);
++	if (!pentry) {
++		pr_err("create red_max_lux proc failed.\n");
++		rc = -EFAULT;
++		goto exit;
++	}
++
++	//green_max_lux
++	pentry = proc_create("green_max_lux", 0666, gdata->proc_pad_als,
++			     &green_max_lux_fops);
++	if (!pentry) {
++		pr_err("create green_max_lux proc failed.\n");
++		rc = -EFAULT;
++		goto exit;
++	}
++
++	//blue_max_lux
++	pentry = proc_create("blue_max_lux", 0666, gdata->proc_pad_als,
++			     &blue_max_lux_fops);
++	if (!pentry) {
++		pr_err("create blue_max_lux proc failed.\n");
++		rc = -EFAULT;
++		goto exit;
++	}
++
++	//white_max_lux
++	pentry = proc_create("white_max_lux", 0666, gdata->proc_pad_als,
++			     &white_max_lux_fops);
++	if (!pentry) {
++		pr_err("create white_max_lux proc failed.\n");
++		rc = -EFAULT;
++		goto exit;
++	}
++
++	//cali_coe
++	pentry = proc_create("cali_coe", 0666, gdata->proc_pad_als,
++			     &cali_coe_fops);
++	if (!pentry) {
++		pr_err("create cali_coe proc failed.\n");
++		rc = -EFAULT;
++		goto exit;
++	}
++
++	//row_coe
++	pentry = proc_create("row_coe", 0666, gdata->proc_pad_als,
++			     &row_coe_fops);
++	if (!pentry) {
++		pr_err("create row_coe proc failed.\n");
++		rc = -EFAULT;
++		goto exit;
++	}
+ exit:
+-    if (rc < 0) {
+-        kfree(gdata);
+-        gdata = NULL;
+-    }
++	if (rc < 0) {
++		kfree(gdata);
++		gdata = NULL;
++	}
+ 
+-    return rc;
++	return rc;
+ }
+ 
+ void pad_als_data_clean(void)
+ {
+-    if (gdata) {
+-        kfree(gdata);
+-        gdata = NULL;
+-    }
++	if (gdata) {
++		kfree(gdata);
++		gdata = NULL;
++	}
+ }
+ 
+ //call init api in oplus_sensor_devinfo.c
+diff --git a/drivers/soc/oplus/sensor/oplus_press_cali_info.c b/drivers/soc/oplus/sensor/oplus_press_cali_info.c
+index c60fe934e..f4de334a7 100644
+--- a/drivers/soc/oplus/sensor/oplus_press_cali_info.c
++++ b/drivers/soc/oplus/sensor/oplus_press_cali_info.c
+@@ -19,147 +19,147 @@
+ 
+ extern struct proc_dir_entry *sensor_proc_dir;
+ struct oplus_press_cali_data {
+-    int offset;
+-    struct proc_dir_entry       *proc_oplus_press;
++	int offset;
++	struct proc_dir_entry *proc_oplus_press;
+ };
+ static struct oplus_press_cali_data *gdata = NULL;
+ 
+ static ssize_t press_offset_read_proc(struct file *file, char __user *buf,
+-    size_t count, loff_t *off)
++				      size_t count, loff_t *off)
+ {
+-    char page[256] = {0};
+-    int len = 0;
++	char page[256] = { 0 };
++	int len = 0;
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
+-    len = sprintf(page, "%d", gdata->offset);
++	len = sprintf(page, "%d", gdata->offset);
+ 
+-    if (len > *off) {
+-        len -= *off;
+-    } else {
+-        len = 0;
+-    }
++	if (len > *off) {
++		len -= *off;
++	} else {
++		len = 0;
++	}
+ 
+-    if (copy_to_user(buf, page, (len < count ? len : count))) {
+-        return -EFAULT;
+-    }
++	if (copy_to_user(buf, page, (len < count ? len : count))) {
++		return -EFAULT;
++	}
+ 
+-    *off += len < count ? len : count;
+-    return (len < count ? len : count);
++	*off += len < count ? len : count;
++	return (len < count ? len : count);
+ }
+-static ssize_t press_offset_write_proc(struct file *file, const char __user *buf,
+-    size_t count, loff_t *off)
++static ssize_t press_offset_write_proc(struct file *file,
++				       const char __user *buf, size_t count,
++				       loff_t *off)
+ 
+ {
+-    char page[256] = {0};
+-    int input = 0;
++	char page[256] = { 0 };
++	int input = 0;
+ 
+-    if (!gdata) {
+-        return -ENOMEM;
+-    }
++	if (!gdata) {
++		return -ENOMEM;
++	}
+ 
++	if (count > 256) {
++		count = 256;
++	}
+ 
+-    if (count > 256) {
+-        count = 256;
+-    }
++	if (count > *off) {
++		count -= *off;
++	} else {
++		count = 0;
++	}
+ 
+-    if (count > *off) {
+-        count -= *off;
+-    } else {
+-        count = 0;
+-    }
++	if (copy_from_user(page, buf, count)) {
++		return -EFAULT;
++	}
+ 
+-    if (copy_from_user(page, buf, count)) {
+-        return -EFAULT;
+-    }
++	*off += count;
+ 
+-    *off += count;
++	if (sscanf(page, "%d", &input) != 1) {
++		count = -EINVAL;
++		return count;
++	}
+ 
+-    if (sscanf(page, "%d", &input) != 1) {
+-        count = -EINVAL;
+-        return count;
+-    }
++	if (input != gdata->offset) {
++		gdata->offset = input;
++	}
+ 
+-    if (input != gdata->offset) {
+-        gdata->offset = input;
+-    }
+-
+-    return count;
++	return count;
+ }
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
+ static const struct proc_ops press_offset_fops = {
+-        .proc_read = press_offset_read_proc,
+-        .proc_write = press_offset_write_proc,
++	.proc_read = press_offset_read_proc,
++	.proc_write = press_offset_write_proc,
+ };
+ #else
+ static struct file_operations press_offset_fops = {
+-    .read = press_offset_read_proc,
+-    .write = press_offset_write_proc,
++	.read = press_offset_read_proc,
++	.write = press_offset_write_proc,
+ };
+ #endif
+ 
+ int oplus_press_cali_data_init(void)
+ {
+-    int rc = 0;
+-    struct proc_dir_entry *pentry;
++	int rc = 0;
++	struct proc_dir_entry *pentry;
+ 
+-    struct oplus_press_cali_data *data = NULL;
++	struct oplus_press_cali_data *data = NULL;
+ 
+-    pr_info("%s call\n", __func__);
+-    if (gdata) {
+-        printk("%s:just can be call one time\n", __func__);
+-        return 0;
+-    }
++	pr_info("%s call\n", __func__);
++	if (gdata) {
++		printk("%s:just can be call one time\n", __func__);
++		return 0;
++	}
+ 
+-    data = kzalloc(sizeof(struct oplus_press_cali_data), GFP_KERNEL);
++	data = kzalloc(sizeof(struct oplus_press_cali_data), GFP_KERNEL);
+ 
+-    if (data == NULL) {
+-        rc = -ENOMEM;
+-        printk("%s:kzalloc fail %d\n", __func__, rc);
+-        return rc;
+-    }
++	if (data == NULL) {
++		rc = -ENOMEM;
++		printk("%s:kzalloc fail %d\n", __func__, rc);
++		return rc;
++	}
+ 
+-    gdata = data;
+-    gdata->offset = 0;
++	gdata = data;
++	gdata->offset = 0;
+ 
+-    if (gdata->proc_oplus_press) {
+-        printk("proc_oplus_press has alread inited\n");
+-        return 0;
+-    }
++	if (gdata->proc_oplus_press) {
++		printk("proc_oplus_press has alread inited\n");
++		return 0;
++	}
+ 
+-    gdata->proc_oplus_press =  proc_mkdir("pressure_cali", sensor_proc_dir);
++	gdata->proc_oplus_press = proc_mkdir("pressure_cali", sensor_proc_dir);
+ 
+-    if (!gdata->proc_oplus_press) {
+-        pr_err("can't create proc_oplus_press proc\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
+-    pentry = proc_create("offset", 0666, gdata->proc_oplus_press,
+-            &press_offset_fops);
++	if (!gdata->proc_oplus_press) {
++		pr_err("can't create proc_oplus_press proc\n");
++		rc = -EFAULT;
++		goto exit;
++	}
++	pentry = proc_create("offset", 0666, gdata->proc_oplus_press,
++			     &press_offset_fops);
+ 
+-    if (!pentry) {
+-        pr_err("create offset proc failed.\n");
+-        rc = -EFAULT;
+-        goto exit;
+-    }
++	if (!pentry) {
++		pr_err("create offset proc failed.\n");
++		rc = -EFAULT;
++		goto exit;
++	}
+ 
+ exit:
+-    if (rc < 0) {
+-        kfree(gdata);
+-        gdata = NULL;
+-    }
++	if (rc < 0) {
++		kfree(gdata);
++		gdata = NULL;
++	}
+ 
+-    return rc;
++	return rc;
+ }
+ 
+ void oplus_press_cali_data_clean(void)
+ {
+-    if (gdata) {
+-        kfree(gdata);
+-        gdata = NULL;
+-    }
++	if (gdata) {
++		kfree(gdata);
++		gdata = NULL;
++	}
+ }
+ 
+ //call init api in oplus_sensor_devinfo.c
+diff --git a/drivers/soc/oplus/sensor/oplus_sensor_devinfo.c b/drivers/soc/oplus/sensor/oplus_sensor_devinfo.c
+index e0e323bb8..456affa50 100644
+--- a/drivers/soc/oplus/sensor/oplus_sensor_devinfo.c
++++ b/drivers/soc/oplus/sensor/oplus_sensor_devinfo.c
+@@ -8,9 +8,11 @@
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/gpio.h>
+ 
+-#define CLOSE_PD  1
++#define CLOSE_PD 1
+ #define CLOSE_PD_CONDITION 2
+-#define ALIGN4(s) ((sizeof(s) + 3)&(~0x3))
++#ifndef ALIGN4
++#define ALIGN4(s) ((sizeof(s) + 3) & (~0x3))
++#endif
+ #define SAR_MAX_CH_NUM 5
+ 
+ #define ALS_DEFAULT_PROPERTY_VALUE 1000
+@@ -21,29 +23,22 @@ extern void oplus_press_cali_data_clean(void);
+ extern int pad_als_data_init(void);
+ extern void pad_als_data_clean(void);
+ 
+-struct sensor_info * g_chip = NULL;
++struct sensor_info *g_chip = NULL;
++struct sensor_info_old *g_chip_old = NULL;
+ 
+ struct proc_dir_entry *sensor_proc_dir = NULL;
+ static struct oplus_als_cali_data *gdata = NULL;
+ static uint32_t g_ldo_enable;
+ 
+-
+-
+-static char* als_rear_feature[] = {
++static char *als_rear_feature[] = {
+ 	"als-factor",
+ };
+ 
+-
+-__attribute__((weak)) void oplus_device_dir_redirect(struct sensor_info * chip)
+-{
+-	pr_info("%s oplus_device_dir_redirect \n", __func__);
+-};
+-
+ __attribute__((weak)) unsigned int get_serialID(void)
+ {
+ 	return 0;
+ };
+-static void is_need_close_pd(struct sensor_hw* hw, struct device_node *ch_node)
++static void is_need_close_pd(struct sensor_hw *hw, struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	int value = 0;
+@@ -57,17 +52,19 @@ static void is_need_close_pd(struct sensor_hw* hw, struct device_node *ch_node)
+ 		if (CLOSE_PD == value) {
+ 			hw->feature.feature[2] = CLOSE_PD;
+ 		} else if (CLOSE_PD_CONDITION == value) {
+-			sn_size = of_property_count_elems_of_size(ch_node, "sn_number", sizeof(uint32_t));
++			sn_size = of_property_count_elems_of_size(
++				ch_node, "sn_number", sizeof(uint32_t));
+ 			pr_info("sn size %d\n", sn_size);
+-			specific_sn = (uint32_t *)kzalloc(sizeof(uint32_t) * sn_size, GFP_KERNEL);
++			specific_sn = (uint32_t *)kzalloc(
++				sizeof(uint32_t) * sn_size, GFP_KERNEL);
+ 
+ 			if (!specific_sn) {
+ 				pr_err("%s kzalloc failed!\n", __func__);
+ 				return;
+ 			}
+ 
+-			of_property_read_u32_array(ch_node, "sn_number", specific_sn, sn_size);
+-
++			of_property_read_u32_array(ch_node, "sn_number",
++						   specific_sn, sn_size);
+ 
+ 			for (di = 0; di < sn_size; di++) {
+ 				if (specific_sn[di] == get_serialID()) {
+@@ -79,10 +76,10 @@ static void is_need_close_pd(struct sensor_hw* hw, struct device_node *ch_node)
+ 			kfree(specific_sn);
+ 		}
+ 	}
+-
+ }
+ 
+-static void parse_physical_sensor_common_dts(struct sensor_hw* hw, struct device_node *ch_node)
++static void parse_physical_sensor_common_dts(struct sensor_hw *hw,
++					     struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	uint32_t chip_value = 0;
+@@ -97,7 +94,7 @@ static void parse_physical_sensor_common_dts(struct sensor_hw* hw, struct device
+ 	rc = of_property_read_u32(ch_node, "bus-number", &chip_value);
+ 
+ 	if (rc) {
+-		hw->bus_number = DEFAULT_CONFIG;/*read from registry */
++		hw->bus_number = DEFAULT_CONFIG; /*read from registry */
+ 	} else {
+ 		hw->bus_number = chip_value;
+ 	}
+@@ -105,7 +102,7 @@ static void parse_physical_sensor_common_dts(struct sensor_hw* hw, struct device
+ 	rc = of_property_read_u32(ch_node, "sensor-direction", &chip_value);
+ 
+ 	if (rc) {
+-		hw->direction = DEFAULT_CONFIG;/*read from registry */
++		hw->direction = DEFAULT_CONFIG; /*read from registry */
+ 	} else {
+ 		hw->direction = chip_value;
+ 	}
+@@ -113,29 +110,33 @@ static void parse_physical_sensor_common_dts(struct sensor_hw* hw, struct device
+ 	rc = of_property_read_u32(ch_node, "irq-number", &chip_value);
+ 
+ 	if (rc) {
+-		hw->irq_number = DEFAULT_CONFIG;/*read from registry */
++		hw->irq_number = DEFAULT_CONFIG; /*read from registry */
+ 	} else {
+ 		hw->irq_number = chip_value;
+ 	}
+-
+ }
+ 
+-static void parse_magnetic_sensor_dts(struct sensor_hw* hw, struct device_node *ch_node)
++static void parse_magnetic_sensor_dts(struct sensor_hw *hw,
++				      struct device_node *ch_node)
+ {
+ 	int value = 0;
+ 	int rc = 0;
+ 	int di = 0;
+-	int soft_default_para[18] = {10000, 0, 0, 0, 0, 0, 0, 0, 10000, 0, 0, 0, 0, 0, 0, 0, 10000, 0};
++	int soft_default_para[18] = { 10000, 0, 0, 0, 0, 0, 0, 0,     10000,
++				      0,     0, 0, 0, 0, 0, 0, 10000, 0 };
+ 	/*set default defaut mag */
+-	memcpy((void *)&hw->feature.parameter[0], (void *)&soft_default_para[0], sizeof(soft_default_para));
++	memcpy((void *)&hw->feature.parameter[0], (void *)&soft_default_para[0],
++	       sizeof(soft_default_para));
+ 	rc = of_property_read_u32(ch_node, "parameter-number", &value);
+ 	if (!rc && value > 0 && value < PARAMETER_NUM) {
+-		rc = of_property_read_u32_array(ch_node,
+-				"soft-mag-parameter", &hw->feature.parameter[0], value);
++		rc = of_property_read_u32_array(ch_node, "soft-mag-parameter",
++						&hw->feature.parameter[0],
++						value);
+ 		for (di = 0; di < value; di++) {
+-			SENSOR_DEVINFO_DEBUG("soft magnetic parameter[%d] : %d\n", di,
++			SENSOR_DEVINFO_DEBUG(
++				"soft magnetic parameter[%d] : %d\n", di,
+ 				hw->feature.parameter[di]);
+-			}
++		}
+ 		return;
+ 	} else if (rc) {
+ 		int prj_id = 0;
+@@ -145,30 +146,44 @@ static void parse_magnetic_sensor_dts(struct sensor_hw* hw, struct device_node *
+ 		prj_id = get_project();
+ 		for_each_child_of_node(node, ch_node_mag) {
+ 			if (ch_node_mag == NULL) {
+-				SENSOR_DEVINFO_DEBUG(" the mag_para use default parametyers");
++				SENSOR_DEVINFO_DEBUG(
++					" the mag_para use default parametyers");
+ 				return;
+-				}
+-			rc = of_property_read_u32(ch_node_mag, "projects-num", &value);
++			}
++			rc = of_property_read_u32(ch_node_mag, "projects-num",
++						  &value);
+ 			SENSOR_DEVINFO_DEBUG("get that project is %d", prj_id);
+ 			rc = of_property_read_u32_array(ch_node_mag,
+-						"match-projects", &prj_dir[0], value);
++							"match-projects",
++							&prj_dir[0], value);
+ 			for (di = 0; di < value; di++) {
+-				SENSOR_DEVINFO_DEBUG(" which get there are %d projects", prj_dir[di]);
++				SENSOR_DEVINFO_DEBUG(
++					" which get there are %d projects",
++					prj_dir[di]);
+ 				if (prj_dir[di] == prj_id) {
+-				rc = of_property_read_u32(ch_node_mag, "parameter-number", &value);
+-					if (!rc && value > 0 && value < PARAMETER_NUM) {
+-					rc = of_property_read_u32_array(ch_node_mag,
+-						"soft-mag-parameter", &hw->feature.parameter[0], value);
+-					for (di = 0; di < value; di++) {
+-						SENSOR_DEVINFO_DEBUG("soft magnetic parameter[%d] : %d\n", di,
+-							hw->feature.parameter[di]);
++					rc = of_property_read_u32(
++						ch_node_mag, "parameter-number",
++						&value);
++					if (!rc && value > 0 &&
++					    value < PARAMETER_NUM) {
++						rc = of_property_read_u32_array(
++							ch_node_mag,
++							"soft-mag-parameter",
++							&hw->feature
++								 .parameter[0],
++							value);
++						for (di = 0; di < value; di++) {
++							SENSOR_DEVINFO_DEBUG(
++								"soft magnetic parameter[%d] : %d\n",
++								di,
++								hw->feature.parameter
++									[di]);
+ 						}
+ 						return;
+ 					} else {
+ 						pr_info("parse soft magnetic parameter failed!\n");
+ 					}
+-				}
+-				else
++				} else
+ 					continue;
+ 			}
+ 		}
+@@ -177,36 +192,21 @@ static void parse_magnetic_sensor_dts(struct sensor_hw* hw, struct device_node *
+ 	}
+ }
+ 
+-static void parse_proximity_sensor_dts(struct sensor_hw* hw, struct device_node *ch_node)
++static void parse_proximity_sensor_dts(struct sensor_hw *hw,
++				       struct device_node *ch_node)
+ {
+ 	int value = 0;
+ 	int rc = 0;
+ 	int di = 0;
+ 	char *param[] = {
+-		"low_step",
+-		"high_step",
+-		"low_limit",
+-		"high_limit",
+-		"dirty_low_step",
+-		"dirty_high_step",
+-		"ps_dirty_limit",
+-		"ps_ir_limit",
+-		"ps_adjust_min",
+-		"ps_adjust_max",
+-		"sampling_count",
+-		"step_max",
+-		"step_min",
+-		"step_div",
+-		"anti_shake_delta",
+-		"dynamic_cali_max",
+-		"raw2offset_radio",
+-		"offset_max",
+-		"offset_range_min",
+-		"offset_range_max",
+-		"force_cali_limit",
+-		"cali_jitter_limit",
+-		"cal_offset_margin",
+-		"esd_gpio_use"
++		"low_step",	     "high_step",	  "low_limit",
++		"high_limit",	     "dirty_low_step",	  "dirty_high_step",
++		"ps_dirty_limit",    "ps_ir_limit",	  "ps_adjust_min",
++		"ps_adjust_max",     "sampling_count",	  "step_max",
++		"step_min",	     "step_div",	  "anti_shake_delta",
++		"dynamic_cali_max",  "raw2offset_radio",  "offset_max",
++		"offset_range_min",  "offset_range_max",  "force_cali_limit",
++		"cali_jitter_limit", "cal_offset_margin", "esd_gpio_use"
+ 	};
+ 	rc = of_property_read_u32(ch_node, "ps-type", &value);
+ 
+@@ -234,72 +234,59 @@ static void parse_proximity_sensor_dts(struct sensor_hw* hw, struct device_node
+ 			hw->feature.parameter[di] = value;
+ 		}
+ 
+-		SENSOR_DEVINFO_DEBUG("parameter[%d] : %d\n", di, hw->feature.parameter[di]);
++		SENSOR_DEVINFO_DEBUG("parameter[%d] : %d\n", di,
++				     hw->feature.parameter[di]);
+ 	}
+ 
+ 	rc = of_property_read_u32(ch_node, "parameter-number", &value);
+ 
+ 	if (!rc && value > 0 && value < REG_NUM - 1) {
+ 		hw->feature.reg[0] = value;
+-		rc = of_property_read_u32_array(ch_node,
+-				"sensor-reg", &hw->feature.reg[1], value);
++		rc = of_property_read_u32_array(ch_node, "sensor-reg",
++						&hw->feature.reg[1], value);
+ 
+ 		for (di = 0; di < value / 2; di++) {
+-			SENSOR_DEVINFO_DEBUG("sensor reg 0x%x = 0x%x\n", hw->feature.reg[di * 2 + 1],
+-				hw->feature.reg[2 * di + 2]);
++			SENSOR_DEVINFO_DEBUG("sensor reg 0x%x = 0x%x\n",
++					     hw->feature.reg[di * 2 + 1],
++					     hw->feature.reg[2 * di + 2]);
+ 		}
+ 	} else {
+ 		pr_info("parse alsps sensor reg failed\n");
+ 	}
+ 
+-	SENSOR_DEVINFO_DEBUG("ps-type:%d ps_saturation:%d is_need_close_pd:%d\n",
+-		hw->feature.feature[0], hw->feature.feature[1], hw->feature.feature[2]);
++	SENSOR_DEVINFO_DEBUG(
++		"ps-type:%d ps_saturation:%d is_need_close_pd:%d\n",
++		hw->feature.feature[0], hw->feature.feature[1],
++		hw->feature.feature[2]);
+ }
+ 
+-static void parse_light_sensor_dts(struct sensor_hw* hw, struct device_node *ch_node)
++static void parse_light_sensor_dts(struct sensor_hw *hw,
++				   struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	int value = 0;
+ 	int di = 0;
+ 
+-	char *als_feature[] = {
+-		"als-type",
+-		"is-unit-device",
+-		"is-als-dri",
+-		"als-factor",
+-		"is_als_initialed",
+-		"als_buffer_length",
+-		"normalization_value",
+-		"use_lb_algo",
+-		"para-matrix",
+-		"als_ratio_type"
+-	};
++	char *als_feature[] = { "als-type",
++				"is-unit-device",
++				"is-als-dri",
++				"als-factor",
++				"is_als_initialed",
++				"als_buffer_length",
++				"normalization_value",
++				"use_lb_algo",
++				"para-matrix",
++				"als_ratio_type" };
+ 
+ 	char *light_para[] = {
+-		"coef_a",
+-		"coef_b",
+-		"coef_c",
+-		"coef_d",
+-		"coef_e",
+-		"coef_ratio",
++		"coef_a", "coef_b", "coef_c", "coef_d", "coef_e", "coef_ratio",
+ 		"gold-reset-scale", /*gold scale value after sale*/
+ 		/*lb para begin*/
+-		"lcd_type",
+-		"linear_comp_scope",
+-		"linear_comp_intercept",
+-		"temp_lux",
+-		"coef",
+-		"bal_coef",
+-		"ir_coef_stage_0",
+-		"ir_coef_stage_1",
+-		"ir_coef_stage_2",
+-		"ir_coef_stage_3",
+-		"ir_coef_val_0",
+-		"ir_coef_val_1",
+-		"ir_coef_val_2",
+-		"ir_coef_val_3",
+-		"ir_coef_val_4",
+-		"lb-dbv-coefs-id",
++		"lcd_type", "linear_comp_scope", "linear_comp_intercept",
++		"temp_lux", "coef", "bal_coef", "ir_coef_stage_0",
++		"ir_coef_stage_1", "ir_coef_stage_2", "ir_coef_stage_3",
++		"ir_coef_val_0", "ir_coef_val_1", "ir_coef_val_2",
++		"ir_coef_val_3", "ir_coef_val_4", "lb-dbv-coefs-id",
+ 		"light-cut",
+ 		/*lb para end*/
+ 	};
+@@ -317,13 +304,15 @@ static void parse_light_sensor_dts(struct sensor_hw* hw, struct device_node *ch_
+ 			}
+ 		} else if (0 == strncmp(als_feature[di], "norm", 4)) {
+ 			hw->feature.feature[di] = 1057;
+-		} else if (0 == strncmp(als_feature[di], "als_ratio_type", strlen("als_ratio_type"))) {
++		} else if (0 == strncmp(als_feature[di], "als_ratio_type",
++					strlen("als_ratio_type"))) {
+ 			hw->feature.feature[di] = 0; /*set defaut zero*/
+ 		} else {
+ 			pr_info("parse %s failed!", als_feature[di]);
+ 		}
+ 
+-		SENSOR_DEVINFO_DEBUG("light feature[%s] : %d\n", als_feature[di], hw->feature.feature[di]);
++		SENSOR_DEVINFO_DEBUG("light feature[%s] : %d\n",
++				     als_feature[di], hw->feature.feature[di]);
+ 	}
+ 
+ 	for (di = 0; di < ARRAY_SIZE(light_para); di++) {
+@@ -331,23 +320,28 @@ static void parse_light_sensor_dts(struct sensor_hw* hw, struct device_node *ch_
+ 
+ 		if (!rc) {
+ 			hw->feature.parameter[di] = value;
+-		} else if (0 == strncmp(light_para[di], "gold-reset-scale", strlen("gold-reset-scale"))) {
+-			hw->feature.parameter[di] = 1001; /*set defaut value 1001*/
++		} else if (0 == strncmp(light_para[di], "gold-reset-scale",
++					strlen("gold-reset-scale"))) {
++			hw->feature.parameter[di] =
++				1001; /*set defaut value 1001*/
+ 		} else {
+ 			hw->feature.parameter[di] = 0; /*set defaut param*/
+ 			pr_info("parse %s failed!", light_para[di]);
+ 		}
+-		SENSOR_DEVINFO_DEBUG("light_para[%s] : %d\n", light_para[di], hw->feature.parameter[di]);
++		SENSOR_DEVINFO_DEBUG("light_para[%s] : %d\n", light_para[di],
++				     hw->feature.parameter[di]);
+ 	}
+ }
+-static void parse_light_rear_sensor_dts(struct sensor_hw* hw, struct device_node *ch_node)
++static void parse_light_rear_sensor_dts(struct sensor_hw *hw,
++					struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	int value = 0;
+ 	int di = 0;
+ 
+ 	for (di = 0; di < ARRAY_SIZE(als_rear_feature); di++) {
+-		rc = of_property_read_u32(ch_node, als_rear_feature[di], &value);
++		rc = of_property_read_u32(ch_node, als_rear_feature[di],
++					  &value);
+ 
+ 		if (!rc) {
+ 			hw->feature.feature[di] = value;
+@@ -355,26 +349,33 @@ static void parse_light_rear_sensor_dts(struct sensor_hw* hw, struct device_node
+ 			pr_info("parse %s failed!", als_rear_feature[di]);
+ 		}
+ 
+-		SENSOR_DEVINFO_DEBUG("parse_light_rear_sensor_dts-feature[%d] : %d\n", di, hw->feature.feature[di]);
++		SENSOR_DEVINFO_DEBUG(
++			"parse_light_rear_sensor_dts-feature[%d] : %d\n", di,
++			hw->feature.feature[di]);
+ 	}
+ }
+ 
+-static void parse_sar_sensor_dts(struct sensor_hw* hw, struct device_node *ch_node)
++static void parse_sar_sensor_dts(struct sensor_hw *hw,
++				 struct device_node *ch_node)
+ {
+ 	int di = 0;
+ 	int rc = 0;
+ 	int value = 0;
+-	int dc_offset_default[SAR_MAX_CH_NUM * 2] = {0, 0, 0, 0, 0, 30000, 30000, 30000, 30000, 30000};
++	int dc_offset_default[SAR_MAX_CH_NUM * 2] = {
++		0, 0, 0, 0, 0, 30000, 30000, 30000, 30000, 30000
++	};
+ 	rc = of_property_read_u32(ch_node, "parameter-number", &value);
+ 	if (!rc && value > 0 && value < PARAMETER_NUM) {
+-		rc = of_property_read_u32_array(ch_node,
+-			"sensor-reg", &hw->feature.parameter[0], value);
++		rc = of_property_read_u32_array(ch_node, "sensor-reg",
++						&hw->feature.parameter[0],
++						value);
+ 		for (di = 0; di < value / 2; di++) {
+-			SENSOR_DEVINFO_DEBUG("sensor reg 0x%x = 0x%x\n", hw->feature.parameter[di * 2],
+-				hw->feature.parameter[2 * di + 1]);
++			SENSOR_DEVINFO_DEBUG("sensor reg 0x%x = 0x%x\n",
++					     hw->feature.parameter[di * 2],
++					     hw->feature.parameter[2 * di + 1]);
+ 		}
+ 	} else {
+-			pr_info("parse sar sensor reg failed\n");
++		pr_info("parse sar sensor reg failed\n");
+ 	}
+ 	/*channel-num*/
+ 	rc = of_property_read_u32(ch_node, "channel-num", &value);
+@@ -382,28 +383,37 @@ static void parse_sar_sensor_dts(struct sensor_hw* hw, struct device_node *ch_no
+ 		hw->feature.feature[di] = value;
+ 		SENSOR_DEVINFO_DEBUG("sar channel-num: %d\n", value);
+ 	} else {
+-		pr_info("parse sar sensor channel-num failed, rc %d, value %d", rc, value);
++		pr_info("parse sar sensor channel-num failed, rc %d, value %d",
++			rc, value);
+ 	}
+ 	/*reg->dc_offset*/
+ 	rc = of_property_read_u32(ch_node, "is-dc-offset", &value);
+ 	if (!rc && value == 1) {
+-		memcpy((void *)&hw->feature.reg[0], (void *)&dc_offset_default[0], SAR_MAX_CH_NUM * 2);
++		memcpy((void *)&hw->feature.reg[0],
++		       (void *)&dc_offset_default[0], SAR_MAX_CH_NUM * 2);
+ 		for (di = 0; di < SAR_MAX_CH_NUM; di++) {
+-			SENSOR_DEVINFO_DEBUG("sar dc_offset_l[%d] = %d, dc_offset_H[%d] = %d",
+-				di, hw->feature.reg[di], di + SAR_MAX_CH_NUM, hw->feature.reg[di + SAR_MAX_CH_NUM]);
++			SENSOR_DEVINFO_DEBUG(
++				"sar dc_offset_l[%d] = %d, dc_offset_H[%d] = %d",
++				di, hw->feature.reg[di], di + SAR_MAX_CH_NUM,
++				hw->feature.reg[di + SAR_MAX_CH_NUM]);
+ 		}
+-		rc = of_property_read_u32_array(ch_node, "dc-offset", &hw->feature.reg[0], SAR_MAX_CH_NUM * 2);
++		rc = of_property_read_u32_array(ch_node, "dc-offset",
++						&hw->feature.reg[0],
++						SAR_MAX_CH_NUM * 2);
+ 		for (di = 0; di < SAR_MAX_CH_NUM; di++) {
+-			SENSOR_DEVINFO_DEBUG("sar dc_offset_l[%d] = %d, dc_offset_H[%d] = %d",
+-				di, hw->feature.reg[di], di + SAR_MAX_CH_NUM, hw->feature.reg[di + SAR_MAX_CH_NUM]);
++			SENSOR_DEVINFO_DEBUG(
++				"sar dc_offset_l[%d] = %d, dc_offset_H[%d] = %d",
++				di, hw->feature.reg[di], di + SAR_MAX_CH_NUM,
++				hw->feature.reg[di + SAR_MAX_CH_NUM]);
+ 		}
+ 	} else {
+-			pr_info("parse sar sensor dc_offset failed, rc %d, value %d", rc, value);
++		pr_info("parse sar sensor dc_offset failed, rc %d, value %d",
++			rc, value);
+ 	}
+-
+ }
+ 
+-static void parse_down_sar_sensor_dts(struct sensor_hw* hw, struct device_node *ch_node)
++static void parse_down_sar_sensor_dts(struct sensor_hw *hw,
++				      struct device_node *ch_node)
+ {
+ 	int di = 0;
+ 	int rc = 0;
+@@ -411,48 +421,38 @@ static void parse_down_sar_sensor_dts(struct sensor_hw* hw, struct device_node *
+ 	rc = of_property_read_u32(ch_node, "parameter-number", &value);
+ 
+ 	if (!rc && value > 0 && value < PARAMETER_NUM) {
+-		rc = of_property_read_u32_array(ch_node,
+-				"sensor-reg", &hw->feature.parameter[0], value);
++		rc = of_property_read_u32_array(ch_node, "sensor-reg",
++						&hw->feature.parameter[0],
++						value);
+ 
+ 		for (di = 0; di < value / 2; di++) {
+-			SENSOR_DEVINFO_DEBUG("sensor reg 0x%x = 0x%x\n", hw->feature.parameter[di * 2],
+-				hw->feature.parameter[2 * di + 1]);
++			SENSOR_DEVINFO_DEBUG("sensor reg 0x%x = 0x%x\n",
++					     hw->feature.parameter[di * 2],
++					     hw->feature.parameter[2 * di + 1]);
+ 		}
+ 
+ 	} else {
+ 		pr_info("parse down-sar sensor reg failed\n");
+ 	}
+-
+ }
+ 
+-static void parse_cct_sensor_dts(struct sensor_hw *hw, struct device_node *ch_node)
++static void parse_cct_sensor_dts(struct sensor_hw *hw,
++				 struct device_node *ch_node)
+ {
+ 	int value = 0;
+ 	int rc = 0;
+ 	int di = 0;
+-	char *feature[] = {
+-		"decoupled-driver",
+-		"publish-sensors",
+-		"is-ch-dri",
+-		"timer-size",
+-		"fac-cali-sensor"
+-	};
++	char *feature[] = { "decoupled-driver", "publish-sensors", "is-ch-dri",
++			    "timer-size", "fac-cali-sensor" };
+ 
+-	char *para[] = {
+-		"para-matrix",
+-		"atime",
+-		"first-atime",
+-		"fac-cali-atime",
+-		"first-again",
+-		"fac-cali-again",
+-		"fd-time",
+-		"fac-cali-fd-time",
+-		"first-fd-gain",
+-		"fac-cali-fd-gain",
+-		"algo-flag"
+-	};
++	char *para[] = { "para-matrix",	  "atime",
++			 "first-atime",	  "fac-cali-atime",
++			 "first-again",	  "fac-cali-again",
++			 "fd-time",	  "fac-cali-fd-time",
++			 "first-fd-gain", "fac-cali-fd-gain",
++			 "algo-flag" };
+ 
+-	hw->feature.feature[0] = 1;/*default use decoupled driver oplus_cct */
++	hw->feature.feature[0] = 1; /*default use decoupled driver oplus_cct */
+ 
+ 	for (di = 0; di < ARRAY_SIZE(feature); di++) {
+ 		rc = of_property_read_u32(ch_node, feature[di], &value);
+@@ -461,7 +461,8 @@ static void parse_cct_sensor_dts(struct sensor_hw *hw, struct device_node *ch_no
+ 			hw->feature.feature[di] = value;
+ 		}
+ 
+-		SENSOR_DEVINFO_DEBUG("cct_feature[%d] : %d\n", di, hw->feature.feature[di]);
++		SENSOR_DEVINFO_DEBUG("cct_feature[%d] : %d\n", di,
++				     hw->feature.feature[di]);
+ 	}
+ 
+ 	for (di = 0; di < ARRAY_SIZE(para); di++) {
+@@ -471,37 +472,27 @@ static void parse_cct_sensor_dts(struct sensor_hw *hw, struct device_node *ch_no
+ 			hw->feature.parameter[di] = value;
+ 		}
+ 
+-		SENSOR_DEVINFO_DEBUG("cct_parameter[%d] : %d\n", di, hw->feature.parameter[di]);
++		SENSOR_DEVINFO_DEBUG("cct_parameter[%d] : %d\n", di,
++				     hw->feature.parameter[di]);
+ 	}
+ }
+ 
+-static void parse_cct_rear_sensor_dts(struct sensor_hw *hw, struct device_node *ch_node)
++static void parse_cct_rear_sensor_dts(struct sensor_hw *hw,
++				      struct device_node *ch_node)
+ {
+ 	int value = 0;
+ 	int rc = 0;
+ 	int di = 0;
+-	char *feature[] = {
+-		"decoupled-driver",
+-		"publish-sensors",
+-		"is-ch-dri",
+-		"timer-size",
+-		"fac-cali-sensor"
+-	};
++	char *feature[] = { "decoupled-driver", "publish-sensors", "is-ch-dri",
++			    "timer-size", "fac-cali-sensor" };
+ 
+-	char *para[] = {
+-		"para-matrix",
+-		"atime",
+-		"first-atime",
+-		"fac-cali-atime",
+-		"first-again",
+-		"fac-cali-again",
+-		"fd-time",
+-		"fac-cali-fd-time",
+-		"first-fd-gain",
+-		"fac-cali-fd-gain"
+-	};
++	char *para[] = { "para-matrix",	  "atime",
++			 "first-atime",	  "fac-cali-atime",
++			 "first-again",	  "fac-cali-again",
++			 "fd-time",	  "fac-cali-fd-time",
++			 "first-fd-gain", "fac-cali-fd-gain" };
+ 
+-	hw->feature.feature[0] = 1;/*default use decoupled driver oplus_cct */
++	hw->feature.feature[0] = 1; /*default use decoupled driver oplus_cct */
+ 
+ 	for (di = 0; di < ARRAY_SIZE(feature); di++) {
+ 		rc = of_property_read_u32(ch_node, feature[di], &value);
+@@ -510,7 +501,8 @@ static void parse_cct_rear_sensor_dts(struct sensor_hw *hw, struct device_node *
+ 			hw->feature.feature[di] = value;
+ 		}
+ 
+-		SENSOR_DEVINFO_DEBUG("cct_feature[%d] : %d\n", di, hw->feature.feature[di]);
++		SENSOR_DEVINFO_DEBUG("cct_feature[%d] : %d\n", di,
++				     hw->feature.feature[di]);
+ 	}
+ 
+ 	for (di = 0; di < ARRAY_SIZE(para); di++) {
+@@ -520,20 +512,20 @@ static void parse_cct_rear_sensor_dts(struct sensor_hw *hw, struct device_node *
+ 			hw->feature.parameter[di] = value;
+ 		}
+ 
+-		SENSOR_DEVINFO_DEBUG("cct_parameter[%d] : %d\n", di, hw->feature.parameter[di]);
++		SENSOR_DEVINFO_DEBUG("cct_parameter[%d] : %d\n", di,
++				     hw->feature.parameter[di]);
+ 	}
+ }
+ 
+-static void parse_accelerometer_sensor_dts(struct sensor_hw *hw, struct device_node *ch_node)
++static void parse_accelerometer_sensor_dts(struct sensor_hw *hw,
++					   struct device_node *ch_node)
+ {
+ 	int value = 0;
+ 	int rc = 0;
+ 	int di = 0;
+-	char *feature[] = {
+-		"use-sois"
+-	};
++	char *feature[] = { "use-sois", "single-acc" };
+ 
+-	hw->feature.feature[0] = 0;/*default not use s-ois */
++	hw->feature.feature[0] = 0; /*default not use s-ois */
+ 
+ 	for (di = 0; di < ARRAY_SIZE(feature); di++) {
+ 		rc = of_property_read_u32(ch_node, feature[di], &value);
+@@ -542,11 +534,13 @@ static void parse_accelerometer_sensor_dts(struct sensor_hw *hw, struct device_n
+ 			hw->feature.feature[di] = value;
+ 		}
+ 
+-		SENSOR_DEVINFO_DEBUG("gsensor_feature[%d] : %d\n", di, hw->feature.feature[di]);
++		SENSOR_DEVINFO_DEBUG("gsensor_feature[%d] : %d\n", di,
++				     hw->feature.feature[di]);
+ 	}
+ }
+ 
+-static void parse_each_physical_sensor_dts(struct sensor_hw* hw, struct device_node *ch_node)
++static void parse_each_physical_sensor_dts(struct sensor_hw *hw,
++					   struct device_node *ch_node)
+ {
+ 	if (0 == strncmp(ch_node->name, "msensor", 7)) {
+ 		parse_magnetic_sensor_dts(hw, ch_node);
+@@ -569,10 +563,10 @@ static void parse_each_physical_sensor_dts(struct sensor_hw* hw, struct device_n
+ 	} else {
+ 		/*do nothing */
+ 	}
+-
+ }
+ 
+-static void parse_pickup_sensor_dts(struct sensor_algorithm *algo, struct device_node *ch_node)
++static void parse_pickup_sensor_dts(struct sensor_algorithm *algo,
++				    struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	int value = 0;
+@@ -589,10 +583,11 @@ static void parse_pickup_sensor_dts(struct sensor_algorithm *algo, struct device
+ 	}
+ 
+ 	SENSOR_DEVINFO_DEBUG("is-need-prox: %d, prox-type: %d\n",
+-		algo->feature[0], algo->parameter[0]);
++			     algo->feature[0], algo->parameter[0]);
+ }
+ 
+-static void parse_lux_aod_sensor_dts(struct sensor_algorithm *algo, struct device_node *ch_node)
++static void parse_lux_aod_sensor_dts(struct sensor_algorithm *algo,
++				     struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	int value = 0;
+@@ -614,12 +609,20 @@ static void parse_lux_aod_sensor_dts(struct sensor_algorithm *algo, struct devic
+ 		algo->parameter[2] = value;
+ 	}
+ 
+-	SENSOR_DEVINFO_DEBUG("thrd-low: %d, thrd-high: %d, als-type: %d\n",
+-		algo->parameter[0], algo->parameter[1], algo->parameter[2]);
++	rc = of_property_read_u32(ch_node, "fold-feature", &value);
++
++	if (!rc) {
++		algo->feature[0] = value;
++	}
+ 
++	SENSOR_DEVINFO_DEBUG(
++		"thrd-low: %d, thrd-high: %d, als-type: %d, fold-feature: %d\n",
++		algo->parameter[0], algo->parameter[1], algo->parameter[2],
++		algo->feature[0]);
+ }
+ 
+-static void parse_fp_display_sensor_dts(struct sensor_algorithm *algo, struct device_node *ch_node)
++static void parse_fp_display_sensor_dts(struct sensor_algorithm *algo,
++					struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	int value = 0;
+@@ -632,7 +635,8 @@ static void parse_fp_display_sensor_dts(struct sensor_algorithm *algo, struct de
+ 	SENSOR_DEVINFO_DEBUG("prox-type :%d\n", algo->parameter[0]);
+ }
+ 
+-static void parse_mag_fusion_sensor_dts(struct sensor_algorithm *algo, struct device_node *ch_node)
++static void parse_mag_fusion_sensor_dts(struct sensor_algorithm *algo,
++					struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	int value = 0;
+@@ -649,10 +653,12 @@ static void parse_mag_fusion_sensor_dts(struct sensor_algorithm *algo, struct de
+ 		algo->feature[1] = value;
+ 	}
+ 
+-	SENSOR_DEVINFO_DEBUG("fusion-type :%d mag-type : %d\n", algo->feature[0], algo->feature[1]);
++	SENSOR_DEVINFO_DEBUG("fusion-type :%d mag-type : %d\n",
++			     algo->feature[0], algo->feature[1]);
+ }
+ 
+-static void parse_oplus_measurement_sensor_dts(struct sensor_algorithm *algo, struct device_node *ch_node)
++static void parse_oplus_measurement_sensor_dts(struct sensor_algorithm *algo,
++					       struct device_node *ch_node)
+ {
+ 	int rc = 0;
+ 	int value = 0;
+@@ -670,10 +676,11 @@ static void parse_oplus_measurement_sensor_dts(struct sensor_algorithm *algo, st
+ 	}
+ 
+ 	SENSOR_DEVINFO_DEBUG("acc-range: %d, gyro-range: %d\n",
+-		algo->parameter[0], algo->parameter[1]);
++			     algo->parameter[0], algo->parameter[1]);
+ }
+ 
+-static void parse_each_virtual_sensor_dts(struct sensor_algorithm *algo, struct device_node * ch_node)
++static void parse_each_virtual_sensor_dts(struct sensor_algorithm *algo,
++					  struct device_node *ch_node)
+ {
+ 	if (0 == strncmp(ch_node->name, "pickup", 6)) {
+ 		parse_pickup_sensor_dts(algo, ch_node);
+@@ -688,13 +695,11 @@ static void parse_each_virtual_sensor_dts(struct sensor_algorithm *algo, struct
+ 	} else {
+ 		/* do nothing */
+ 	}
+-
+ }
+ 
+ static void oplus_sensor_parse_dts(struct platform_device *pdev)
+ {
+ 	struct device_node *node = pdev->dev.of_node;
+-	struct sensor_info * chip = platform_get_drvdata(pdev);
+ 	int rc = 0;
+ 	int value = 0;
+ 	bool is_virtual_sensor = false;
+@@ -714,8 +719,8 @@ static void oplus_sensor_parse_dts(struct platform_device *pdev)
+ 
+ 		rc = of_property_read_u32(ch_node, "sensor-type", &value);
+ 
+-		if (rc || (is_virtual_sensor && value >= SENSOR_ALGO_NUM)
+-			|| value >= SENSORS_NUM) {
++		if (rc || (is_virtual_sensor && value >= SENSOR_ALGO_NUM) ||
++		    value >= SENSORS_NUM) {
+ 			pr_info("parse sensor type failed!\n");
+ 			continue;
+ 		} else {
+@@ -723,8 +728,15 @@ static void oplus_sensor_parse_dts(struct platform_device *pdev)
+ 		}
+ 
+ 		if (!is_virtual_sensor) {
+-			chip->s_vector[sensor_type].sensor_id = sensor_type;
+-			rc = of_property_read_u32(ch_node, "sensor-index", &value);
++			if (g_chip) {
++				g_chip->s_vector[sensor_type].sensor_id =
++					sensor_type;
++			} else if (g_chip_old) {
++				g_chip_old->s_vector[sensor_type].sensor_id =
++					sensor_type;
++			}
++			rc = of_property_read_u32(ch_node, "sensor-index",
++						  &value);
+ 
+ 			if (rc || value >= SOURCE_NUM) {
+ 				pr_info("parse sensor index failed!\n");
+@@ -733,25 +745,28 @@ static void oplus_sensor_parse_dts(struct platform_device *pdev)
+ 				sensor_index = value;
+ 			}
+ 
+-			hw = &chip->s_vector[sensor_type].hw[sensor_index];
++			if (g_chip) {
++				hw = &g_chip->s_vector[sensor_type]
++					      .hw[sensor_index];
++			} else if (g_chip_old) {
++				hw = &g_chip_old->s_vector[sensor_type]
++					      .hw[sensor_index];
++			}
+ 			parse_physical_sensor_common_dts(hw, ch_node);
+-			SENSOR_DEVINFO_DEBUG("chip->s_vector[%d].hw[%d] : sensor-name %d, \
+-					bus-number %d, sensor-direction %d, \
+-					irq-number %d\n",
+-				sensor_type, sensor_index,
+-				chip->s_vector[sensor_type].hw[sensor_index].sensor_name,
+-				chip->s_vector[sensor_type].hw[sensor_index].bus_number,
+-				chip->s_vector[sensor_type].hw[sensor_index].direction,
+-				chip->s_vector[sensor_type].hw[sensor_index].irq_number);
+ 			parse_each_physical_sensor_dts(hw, ch_node);
+ 		} else {
+-			chip->a_vector[sensor_type].sensor_id = sensor_type;
+-			SENSOR_DEVINFO_DEBUG("chip->a_vector[%d].sensor_id : sensor_type %d",
+-				sensor_type, chip->a_vector[sensor_type].sensor_id, sensor_type);
+-			algo = &chip->a_vector[sensor_type];
++			if (g_chip) {
++				g_chip->a_vector[sensor_type].sensor_id =
++					sensor_type;
++				algo = &g_chip->a_vector[sensor_type];
++			} else if (g_chip_old) {
++				g_chip_old->a_vector[sensor_type].sensor_id =
++					sensor_type;
++				algo = &g_chip_old->a_vector[sensor_type];
++			}
+ 			parse_each_virtual_sensor_dts(algo, ch_node);
+ 		}
+-	}/*for_each_child_of_node */
++	} /*for_each_child_of_node */
+ 
+ 	rc = of_property_read_u32(node, "als-dev_coef_1", &value);
+ 
+@@ -759,7 +774,8 @@ static void oplus_sensor_parse_dts(struct platform_device *pdev)
+ 		gdata->dev_coef_1 = ALS_DEFAULT_PROPERTY_VALUE;
+ 	} else {
+ 		gdata->dev_coef_1 = value == ALS_DEFAULT_PROPERTY_VALUE ?
+-				ALS_DEFAULT_PROPERTY_VALUE - 1 : value;
++					    ALS_DEFAULT_PROPERTY_VALUE - 1 :
++					    value;
+ 	}
+ 
+ 	rc = of_property_read_u32(node, "als-dev_coef_2", &value);
+@@ -768,7 +784,8 @@ static void oplus_sensor_parse_dts(struct platform_device *pdev)
+ 		gdata->dev_coef_2 = ALS_DEFAULT_PROPERTY_VALUE;
+ 	} else {
+ 		gdata->dev_coef_2 = value == ALS_DEFAULT_PROPERTY_VALUE ?
+-				ALS_DEFAULT_PROPERTY_VALUE - 1 : value;
++					    ALS_DEFAULT_PROPERTY_VALUE - 1 :
++					    value;
+ 	}
+ 
+ 	rc = of_property_read_u32(node, "als-dev_coef_h2l", &value);
+@@ -777,7 +794,8 @@ static void oplus_sensor_parse_dts(struct platform_device *pdev)
+ 		gdata->dev_coef_h2l = ALS_DEFAULT_PROPERTY_VALUE;
+ 	} else {
+ 		gdata->dev_coef_h2l = value == ALS_DEFAULT_PROPERTY_VALUE ?
+-				ALS_DEFAULT_PROPERTY_VALUE - 1 : value;
++					      ALS_DEFAULT_PROPERTY_VALUE - 1 :
++					      value;
+ 	}
+ 
+ 	rc = of_property_read_u32(node, "als-dev_coef_l2h", &value);
+@@ -786,26 +804,32 @@ static void oplus_sensor_parse_dts(struct platform_device *pdev)
+ 		gdata->dev_coef_l2h = ALS_DEFAULT_PROPERTY_VALUE;
+ 	} else {
+ 		gdata->dev_coef_l2h = value == ALS_DEFAULT_PROPERTY_VALUE ?
+-				ALS_DEFAULT_PROPERTY_VALUE - 1 : value;
++					      ALS_DEFAULT_PROPERTY_VALUE - 1 :
++					      value;
+ 	}
+ 
+ 	rc = of_property_read_u32(node, "ldo_enable", &g_ldo_enable);
+-
+-	oplus_device_dir_redirect(chip);
+ }
+ 
+ static ssize_t als_type_read_proc(struct file *file, char __user *buf,
+-	size_t count, loff_t *off)
++				  size_t count, loff_t *off)
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	int len = 0;
+ 
+-	if (!g_chip) {
++	if (g_chip) {
++		len = sprintf(
++			page, "%d",
++			g_chip->s_vector[OPLUS_LIGHT].hw[0].feature.feature[0]);
++	} else if (g_chip_old) {
++		len = sprintf(page, "%d",
++			      g_chip_old->s_vector[OPLUS_LIGHT]
++				      .hw[0]
++				      .feature.feature[0]);
++	} else {
+ 		return -ENOMEM;
+ 	}
+ 
+-	len = sprintf(page, "%d", g_chip->s_vector[OPLUS_LIGHT].hw[0].feature.feature[0]);
+-
+ 	if (len > *off) {
+ 		len -= *off;
+ 	} else {
+@@ -821,9 +845,9 @@ static ssize_t als_type_read_proc(struct file *file, char __user *buf,
+ }
+ 
+ static ssize_t red_max_lux_read_proc(struct file *file, char __user *buf,
+-	size_t count, loff_t *off)
++				     size_t count, loff_t *off)
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	int len = 0;
+ 
+ 	if (!gdata) {
+@@ -846,17 +870,16 @@ static ssize_t red_max_lux_read_proc(struct file *file, char __user *buf,
+ 	return (len < count ? len : count);
+ }
+ static ssize_t red_max_lux_write_proc(struct file *file, const char __user *buf,
+-	size_t count, loff_t *off)
++				      size_t count, loff_t *off)
+ 
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	unsigned int input = 0;
+ 
+ 	if (!gdata) {
+ 		return -ENOMEM;
+ 	}
+ 
+-
+ 	if (count > 256) {
+ 		count = 256;
+ 	}
+@@ -886,9 +909,9 @@ static ssize_t red_max_lux_write_proc(struct file *file, const char __user *buf,
+ }
+ 
+ static ssize_t white_max_lux_read_proc(struct file *file, char __user *buf,
+-	size_t count, loff_t *off)
++				       size_t count, loff_t *off)
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	int len = 0;
+ 
+ 	if (!gdata) {
+@@ -910,18 +933,18 @@ static ssize_t white_max_lux_read_proc(struct file *file, char __user *buf,
+ 	*off += len < count ? len : count;
+ 	return (len < count ? len : count);
+ }
+-static ssize_t white_max_lux_write_proc(struct file *file, const char __user *buf,
+-	size_t count, loff_t *off)
++static ssize_t white_max_lux_write_proc(struct file *file,
++					const char __user *buf, size_t count,
++					loff_t *off)
+ 
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	unsigned int input = 0;
+ 
+ 	if (!gdata) {
+ 		return -ENOMEM;
+ 	}
+ 
+-
+ 	if (count > 256) {
+ 		count = 256;
+ 	}
+@@ -951,9 +974,9 @@ static ssize_t white_max_lux_write_proc(struct file *file, const char __user *bu
+ }
+ 
+ static ssize_t blue_max_lux_read_proc(struct file *file, char __user *buf,
+-	size_t count, loff_t *off)
++				      size_t count, loff_t *off)
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	int len = 0;
+ 
+ 	if (!gdata) {
+@@ -975,18 +998,18 @@ static ssize_t blue_max_lux_read_proc(struct file *file, char __user *buf,
+ 	*off += len < count ? len : count;
+ 	return (len < count ? len : count);
+ }
+-static ssize_t blue_max_lux_write_proc(struct file *file, const char __user *buf,
+-	size_t count, loff_t *off)
++static ssize_t blue_max_lux_write_proc(struct file *file,
++				       const char __user *buf, size_t count,
++				       loff_t *off)
+ 
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	unsigned int input = 0;
+ 
+ 	if (!gdata) {
+ 		return -ENOMEM;
+ 	}
+ 
+-
+ 	if (count > 256) {
+ 		count = 256;
+ 	}
+@@ -1016,9 +1039,9 @@ static ssize_t blue_max_lux_write_proc(struct file *file, const char __user *buf
+ }
+ 
+ static ssize_t green_max_lux_read_proc(struct file *file, char __user *buf,
+-	size_t count, loff_t *off)
++				       size_t count, loff_t *off)
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	int len = 0;
+ 
+ 	if (!gdata) {
+@@ -1040,18 +1063,18 @@ static ssize_t green_max_lux_read_proc(struct file *file, char __user *buf,
+ 	*off += len < count ? len : count;
+ 	return (len < count ? len : count);
+ }
+-static ssize_t green_max_lux_write_proc(struct file *file, const char __user *buf,
+-	size_t count, loff_t *off)
++static ssize_t green_max_lux_write_proc(struct file *file,
++					const char __user *buf, size_t count,
++					loff_t *off)
+ 
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	unsigned int input = 0;
+ 
+ 	if (!gdata) {
+ 		return -ENOMEM;
+ 	}
+ 
+-
+ 	if (count > 256) {
+ 		count = 256;
+ 	}
+@@ -1081,9 +1104,9 @@ static ssize_t green_max_lux_write_proc(struct file *file, const char __user *bu
+ }
+ 
+ static ssize_t cali_coe_read_proc(struct file *file, char __user *buf,
+-	size_t count, loff_t *off)
++				  size_t count, loff_t *off)
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	int len = 0;
+ 
+ 	if (!gdata) {
+@@ -1107,17 +1130,16 @@ static ssize_t cali_coe_read_proc(struct file *file, char __user *buf,
+ }
+ 
+ static ssize_t cali_coe_write_proc(struct file *file, const char __user *buf,
+-	size_t count, loff_t *off)
++				   size_t count, loff_t *off)
+ 
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	unsigned int input = 0;
+ 
+ 	if (!gdata) {
+ 		return -ENOMEM;
+ 	}
+ 
+-
+ 	if (count > 256) {
+ 		count = 256;
+ 	}
+@@ -1147,9 +1169,9 @@ static ssize_t cali_coe_write_proc(struct file *file, const char __user *buf,
+ }
+ 
+ static ssize_t row_coe_read_proc(struct file *file, char __user *buf,
+-	size_t count, loff_t *off)
++				 size_t count, loff_t *off)
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	int len = 0;
+ 
+ 	if (!gdata) {
+@@ -1173,17 +1195,16 @@ static ssize_t row_coe_read_proc(struct file *file, char __user *buf,
+ }
+ 
+ static ssize_t row_coe_write_proc(struct file *file, const char __user *buf,
+-	size_t count, loff_t *off)
++				  size_t count, loff_t *off)
+ 
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	unsigned int input = 0;
+ 
+ 	if (!gdata) {
+ 		return -ENOMEM;
+ 	}
+ 
+-
+ 	if (count > 256) {
+ 		count = 256;
+ 	}
+@@ -1213,16 +1234,17 @@ static ssize_t row_coe_write_proc(struct file *file, const char __user *buf,
+ }
+ 
+ static ssize_t dev_coef_read_proc(struct file *file, char __user *buf,
+-	size_t count, loff_t *off)
++				  size_t count, loff_t *off)
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 	int len = 0;
+ 
+ 	if (!gdata) {
+ 		return -ENOMEM;
+ 	}
+ 
+-	len = sprintf(page, "%d %d %d %d", gdata->dev_coef_1, gdata->dev_coef_2, gdata->dev_coef_h2l, gdata->dev_coef_l2h);
++	len = sprintf(page, "%d %d %d %d", gdata->dev_coef_1, gdata->dev_coef_2,
++		      gdata->dev_coef_h2l, gdata->dev_coef_l2h);
+ 
+ 	if (len > *off) {
+ 		len -= *off;
+@@ -1239,16 +1261,15 @@ static ssize_t dev_coef_read_proc(struct file *file, char __user *buf,
+ }
+ 
+ static ssize_t dev_coef_write_proc(struct file *file, const char __user *buf,
+-	size_t count, loff_t *off)
++				   size_t count, loff_t *off)
+ 
+ {
+-	char page[256] = {0};
++	char page[256] = { 0 };
+ 
+ 	if (!gdata) {
+ 		return -ENOMEM;
+ 	}
+ 
+-
+ 	if (count > 256) {
+ 		count = 256;
+ 	}
+@@ -1265,7 +1286,8 @@ static ssize_t dev_coef_write_proc(struct file *file, const char __user *buf,
+ 
+ 	*off += count;
+ 
+-	if (sscanf(page, "%d %d %d %d", &gdata->dev_coef_1, &gdata->dev_coef_2, &gdata->dev_coef_h2l, &gdata->dev_coef_l2h) != 4) {
++	if (sscanf(page, "%d %d %d %d", &gdata->dev_coef_1, &gdata->dev_coef_2,
++		   &gdata->dev_coef_h2l, &gdata->dev_coef_l2h) != 4) {
+ 		count = -EINVAL;
+ 		return count;
+ 	}
+@@ -1273,8 +1295,6 @@ static ssize_t dev_coef_write_proc(struct file *file, const char __user *buf,
+ 	return count;
+ }
+ 
+-
+-
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
+ static const struct proc_ops als_type_fops = {
+ 	.proc_read = als_type_read_proc,
+@@ -1368,7 +1388,7 @@ static int oplus_als_cali_data_init(void)
+ 		return 0;
+ 	}
+ 
+-	gdata->proc_oplus_als =  proc_mkdir("als_cali", sensor_proc_dir);
++	gdata->proc_oplus_als = proc_mkdir("als_cali", sensor_proc_dir);
+ 
+ 	if (!gdata->proc_oplus_als) {
+ 		pr_err("can't create proc_oplus_als proc\n");
+@@ -1377,7 +1397,7 @@ static int oplus_als_cali_data_init(void)
+ 	}
+ 
+ 	pentry = proc_create("red_max_lux", 0666, gdata->proc_oplus_als,
+-			&red_max_lux_fops);
++			     &red_max_lux_fops);
+ 
+ 	if (!pentry) {
+ 		pr_err("create red_max_lux proc failed.\n");
+@@ -1386,7 +1406,7 @@ static int oplus_als_cali_data_init(void)
+ 	}
+ 
+ 	pentry = proc_create("green_max_lux", 0666, gdata->proc_oplus_als,
+-			&green_max_lux_fops);
++			     &green_max_lux_fops);
+ 
+ 	if (!pentry) {
+ 		pr_err("create green_max_lux proc failed.\n");
+@@ -1395,7 +1415,7 @@ static int oplus_als_cali_data_init(void)
+ 	}
+ 
+ 	pentry = proc_create("blue_max_lux", 0666, gdata->proc_oplus_als,
+-			&blue_max_lux_fops);
++			     &blue_max_lux_fops);
+ 
+ 	if (!pentry) {
+ 		pr_err("create blue_max_lux proc failed.\n");
+@@ -1404,7 +1424,7 @@ static int oplus_als_cali_data_init(void)
+ 	}
+ 
+ 	pentry = proc_create("white_max_lux", 0666, gdata->proc_oplus_als,
+-			&white_max_lux_fops);
++			     &white_max_lux_fops);
+ 
+ 	if (!pentry) {
+ 		pr_err("create white_max_lux proc failed.\n");
+@@ -1413,7 +1433,7 @@ static int oplus_als_cali_data_init(void)
+ 	}
+ 
+ 	pentry = proc_create("cali_coe", 0666, gdata->proc_oplus_als,
+-			&cali_coe_fops);
++			     &cali_coe_fops);
+ 
+ 	if (!pentry) {
+ 		pr_err("create cali_coe proc failed.\n");
+@@ -1422,7 +1442,7 @@ static int oplus_als_cali_data_init(void)
+ 	}
+ 
+ 	pentry = proc_create("row_coe", 0666, gdata->proc_oplus_als,
+-			&row_coe_fops);
++			     &row_coe_fops);
+ 
+ 	if (!pentry) {
+ 		pr_err("create row_coe proc failed.\n");
+@@ -1431,7 +1451,7 @@ static int oplus_als_cali_data_init(void)
+ 	}
+ 
+ 	pentry = proc_create("dev_coef", 0666, gdata->proc_oplus_als,
+-			&dev_coef_fops);
++			     &dev_coef_fops);
+ 
+ 	if (!pentry) {
+ 		pr_err("create dev_coef_l2h proc failed.\n");
+@@ -1439,9 +1459,8 @@ static int oplus_als_cali_data_init(void)
+ 		return rc;
+ 	}
+ 
+-
+ 	pentry = proc_create("als_type", 0666, gdata->proc_oplus_als,
+-			&als_type_fops);
++			     &als_type_fops);
+ 
+ 	if (!pentry) {
+ 		pr_err("create als_type_fops proc failed.\n");
+@@ -1456,11 +1475,11 @@ static int sensor_ldo_init(struct device *dev)
+ {
+ 	int ldo;
+ 	struct device_node *np = dev->of_node;
+-	struct pinctrl	   *gpio_pinctrl;
++	struct pinctrl *gpio_pinctrl;
+ 	struct pinctrl_state *gpio_active;
+ 	struct pinctrl_state *gpio_sleep;
+-	char * active = "sensor_ldo_active";
+-	char * sleep  = "sensor_ldo_sleep";
++	char *active = "sensor_ldo_active";
++	char *sleep = "sensor_ldo_sleep";
+ 
+ 	if (of_property_read_u32(np, "ldo-gpio", &ldo)) {
+ 		dev_err(dev, "%s: ldo-gpio init fail\n", __func__);
+@@ -1490,7 +1509,8 @@ static int sensor_ldo_init(struct device *dev)
+ 
+ static int oplus_devinfo_probe(struct platform_device *pdev)
+ {
+-	struct sensor_info * chip = NULL;
++	struct sensor_info *chip = NULL;
++	struct sensor_info_old *chip_old = NULL;
+ 	size_t smem_size = 0;
+ 	void *smem_addr = NULL;
+ 	int rc = 0;
+@@ -1499,28 +1519,34 @@ static int oplus_devinfo_probe(struct platform_device *pdev)
+ 	pr_info("%s call\n", __func__);
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
+-		smem_size = ALIGN4(struct sensor_info);
+-		rc = qcom_smem_alloc(QCOM_SMEM_HOST_ANY, SMEM_SENSOR, smem_size);
+-		if (rc < 0 && rc != -EEXIST) {
+-				pr_err("%s smem_alloc fail\n", __func__);
+-				rc = -EFAULT;
+-				return rc;
+-		}
++	smem_size = ALIGN4(struct sensor_info);
++	rc = qcom_smem_alloc(QCOM_SMEM_HOST_ANY, SMEM_SENSOR, smem_size);
++	if (rc < 0 && rc != -EEXIST) {
++		pr_err("%s smem_alloc fail\n", __func__);
++		rc = -EFAULT;
++		return rc;
++	}
+ 
+-		smem_size = 0;
++	smem_size = 0;
+ #endif
+-	smem_addr = qcom_smem_get(QCOM_SMEM_HOST_ANY,
+-			SMEM_SENSOR,
+-			&smem_size);
++	smem_addr = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_SENSOR, &smem_size);
+ 
+ 	if (IS_ERR(smem_addr)) {
+-		pr_err("unable to acquire smem SMEM_SENSOR entry, smem_addr %p\n", smem_addr);
++		pr_err("unable to acquire smem SMEM_SENSOR entry, smem_addr %p\n",
++		       smem_addr);
+ 		return -EPROBE_DEFER; /*return -EPROBE_DEFER if smem not ready*/
+ 	}
+ 
+-	chip = (struct sensor_info *)(smem_addr);
+-
+-	memset(chip, 0, sizeof(struct sensor_info));
++	if (smem_size == sizeof(struct sensor_info)) {
++		chip = (struct sensor_info *)(smem_addr);
++		memset(chip, 0, sizeof(struct sensor_info));
++	} else if (smem_size == sizeof(struct sensor_info_old)) {
++		chip_old = (struct sensor_info_old *)(smem_addr);
++		memset(chip_old, 0, sizeof(struct sensor_info_old));
++	} else {
++		pr_err("unsupported SMEM_SENSOR size: %d\n", smem_size);
++		return -EFAULT;
++	}
+ 
+ 	if (gdata) {
+ 		printk("%s:just can be call one time\n", __func__);
+@@ -1537,12 +1563,11 @@ static int oplus_devinfo_probe(struct platform_device *pdev)
+ 
+ 	gdata = data;
+ 
+-	platform_set_drvdata(pdev, chip);
++	g_chip = chip;
++	g_chip_old = chip_old;
+ 
+ 	oplus_sensor_parse_dts(pdev);
+ 
+-	g_chip = chip;
+-
+ 	pr_info("%s success\n", __func__);
+ 
+ 	sensor_proc_dir = proc_mkdir("sensor", NULL);
+@@ -1577,7 +1602,7 @@ static int oplus_devinfo_remove(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id of_drv_match[] = {
+-	{ .compatible = "oplus,sensor-devinfo"},
++	{ .compatible = "oplus,sensor-devinfo" },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, of_drv_match);
+@@ -1603,4 +1628,3 @@ arch_initcall(oplus_devinfo_init);
+ 
+ MODULE_DESCRIPTION("sensor devinfo");
+ MODULE_LICENSE("GPL");
+-
+diff --git a/drivers/soc/oplus/sensor/oplus_sensor_devinfo.h b/drivers/soc/oplus/sensor/oplus_sensor_devinfo.h
+index aafffaad3..b6fdb8773 100644
+--- a/drivers/soc/oplus/sensor/oplus_sensor_devinfo.h
++++ b/drivers/soc/oplus/sensor/oplus_sensor_devinfo.h
+@@ -18,7 +18,7 @@
+ #include <linux/delay.h>
+ #include <linux/slab.h>
+ #include <soc/oplus/system/oplus_project.h>
+-#define SENSOR_DEVINFO_SYNC_TIME  10000 //10s
++#define SENSOR_DEVINFO_SYNC_TIME 10000 //10s
+ 
+ //SMEM_SENSOR = SMEM_VERSION_FIRST + 23,
+ #define SMEM_SENSOR 130
+@@ -26,147 +26,150 @@
+ #define REG_NUM 10
+ #define PARAMETER_NUM 25
+ #define FEATURE_NUM 10
+-#define SOURCE_NUM 2
++#define SOURCE_NUM 3
+ #define ALGO_PARAMETER_NUM 15
+-#define ALGO_FEATURE_NUM  5
++#define ALGO_FEATURE_NUM 5
+ #define DEFAULT_CONFIG 0xff
+ 
+ #define SENSOR_DEBUG
+ #ifdef SENSOR_DEBUG
+ #define SENSOR_DEVINFO_DEBUG(a, arg...) \
+-	do{\
+-		pr_err(a, ##arg);\
+-	}while(0)
++	do {                            \
++		pr_err(a, ##arg);       \
++	} while (0)
+ #else
+ #define SENSOR_DEVINFO_DEBUG(a, arg...)
+ #endif
+ enum sensor_id {
+-    OPLUS_ACCEL,
+-    OPLUS_GYRO,
+-    OPLUS_MAG,
+-    OPLUS_LIGHT,
+-    OPLUS_PROXIMITY,
+-    OPLUS_SAR,
+-    OPLUS_CCT,
+-    OPLUS_CCT_REAR,
+-    OPLUS_BAROMETER,
+-    OPLUS_SARS,
+-    OPLUS_LIGHT_REAR,
+-    SENSORS_NUM
++	OPLUS_ACCEL,
++	OPLUS_GYRO,
++	OPLUS_MAG,
++	OPLUS_LIGHT,
++	OPLUS_PROXIMITY,
++	OPLUS_SAR,
++	OPLUS_CCT,
++	OPLUS_CCT_REAR,
++	OPLUS_BAROMETER,
++	OPLUS_SARS,
++	OPLUS_LIGHT_REAR,
++	SENSORS_NUM
+ };
+ 
+ enum sensor_algo_id {
+-    OPLUS_PICKUP_DETECT,
+-    OPLUS_LUX_AOD,
+-    OPLUS_TP_GESTURE,
+-    OPLUS_FP_DISPLAY,
+-    OPLUS_FREE_FALL,
+-    OPLUS_CAMERA_PROTECT,
+-    OPLUS_MAG_FUSION,
+-    OPLUS_MEASUREMENT,
+-    SENSOR_ALGO_NUM
+-};
+-
+-enum  {
+-    STK3A5X = 0x01,
+-    TCS3701 = 0x02,
+-    TCS3408 = 0x04,
+-    STK3A6X = 0x08,
+-    STK3329 = 0x10,
++	OPLUS_PICKUP_DETECT,
++	OPLUS_LUX_AOD,
++	OPLUS_TP_GESTURE,
++	OPLUS_FP_DISPLAY,
++	OPLUS_FREE_FALL,
++	OPLUS_CAMERA_PROTECT,
++	OPLUS_MAG_FUSION,
++	OPLUS_MEASUREMENT,
++	SENSOR_ALGO_NUM
+ };
+ 
+ enum {
+-    LSM6DSM = 0x01,
+-    BMI160 = 0x02,
+-    LSM6DS3_C = 0x04,
+-    BMI260 = 0x08,
+-    LSM6DSO = 0x10,
+-    ICM4X6XX = 0x20,
+-    ICM4X607 = 0x40,
+-    BMI3X0 = 0x80,
+-    LIS2HH12 = 0x81,
+-    BMA420 = 0x82,
+-    SC7A20 = 0x84,
++	STK3A5X = 0x01,
++	TCS3701 = 0x02,
++	TCS3408 = 0x04,
++	STK3A6X = 0x08,
++	STK3329 = 0x10,
+ };
+ 
+ enum {
+-    AKM09918 = 0x01,
+-    MMC5603 = 0x02,
+-    MXG4300 = 0X04,
++	LSM6DSM = 0x01,
++	BMI160 = 0x02,
++	LSM6DS3_C = 0x04,
++	BMI260 = 0x08,
++	LSM6DSO = 0x10,
++	ICM4X6XX = 0x20,
++	ICM4X607 = 0x40,
++	BMI3X0 = 0x80,
++	LIS2HH12 = 0x81,
++	BMA420 = 0x82,
++	SC7A20 = 0x84,
+ };
+ 
+ enum {
+-    LPS22HH = 0x01,
+-    BMP380 = 0x02,
++	AKM09918 = 0x01,
++	MMC5603 = 0x02,
++	MXG4300 = 0X04,
+ };
+ 
+ enum {
+-    SX9324 = 0x01,
+-    SX9331 = 0x02
++	LPS22HH = 0x01,
++	BMP380 = 0x02,
+ };
+ 
+-enum {
+-    CCT_TCS3408 = 0x01,
+-    CCT_STK37600 = 0x02
+-};
++enum { SX9324 = 0x01, SX9331 = 0x02 };
++
++enum { CCT_TCS3408 = 0x01, CCT_STK37600 = 0x02 };
+ 
+ enum {
+-    TSL2540 = 0x01,
++	TSL2540 = 0x01,
+ };
+ 
+ struct sensor_feature {
+-    int reg[REG_NUM];
+-    int parameter[PARAMETER_NUM];
+-    int feature[FEATURE_NUM];
++	int reg[REG_NUM];
++	int parameter[PARAMETER_NUM];
++	int feature[FEATURE_NUM];
+ };
+ 
+ struct sensor_hw {
+-    uint8_t sensor_name;
+-    uint8_t bus_number;
+-    uint8_t direction;
+-    uint8_t irq_number;
+-    struct sensor_feature feature;
++	uint8_t sensor_name;
++	uint8_t bus_number;
++	uint8_t direction;
++	uint8_t irq_number;
++	struct sensor_feature feature;
+ };
+ 
+ struct sensor_vector {
+-    int sensor_id;
+-    struct sensor_hw hw[SOURCE_NUM];
++	int sensor_id;
++	struct sensor_hw hw[SOURCE_NUM];
+ };
+ 
++struct sensor_vector_old {
++	int sensor_id;
++	struct sensor_hw hw[SOURCE_NUM - 1];
++};
+ 
+ struct sensor_algorithm {
+-    int sensor_id;
+-    int parameter[ALGO_PARAMETER_NUM];
+-    int feature[ALGO_FEATURE_NUM];
++	int sensor_id;
++	int parameter[ALGO_PARAMETER_NUM];
++	int feature[ALGO_FEATURE_NUM];
+ };
+ 
+ struct sensor_info {
+-    int magic_num;
+-    struct sensor_vector s_vector[SENSORS_NUM];
+-    struct sensor_algorithm a_vector[SENSOR_ALGO_NUM];
++	int magic_num;
++	struct sensor_vector s_vector[SENSORS_NUM];
++	struct sensor_algorithm a_vector[SENSOR_ALGO_NUM];
++};
++
++struct sensor_info_old {
++	int magic_num;
++	struct sensor_vector_old s_vector[SENSORS_NUM];
++	struct sensor_algorithm a_vector[SENSOR_ALGO_NUM];
+ };
+ 
+ struct oplus_als_cali_data {
+-    int red_max_lux;
+-    int green_max_lux;
+-    int blue_max_lux;
+-    int white_max_lux;
+-    int cali_coe;
+-    int row_coe;
++	int red_max_lux;
++	int green_max_lux;
++	int blue_max_lux;
++	int white_max_lux;
++	int cali_coe;
++	int row_coe;
+ 	int dev_coef_1;
+ 	int dev_coef_2;
+ 	int dev_coef_h2l;
+ 	int dev_coef_l2h;
+-    struct proc_dir_entry   *proc_oplus_als;
++	struct proc_dir_entry *proc_oplus_als;
+ };
+ 
+-
+ typedef enum {
+-    NORMAL = 0x01,
+-    UNDER_LCD = 0x02,
++	NORMAL = 0x01,
++	UNDER_LCD = 0x02,
+ } alsps_position_type;
+ 
+ typedef enum {
+-    SOFTWARE_CAIL = 0x01,
+-    HARDWARE_CAIL = 0x02,
++	SOFTWARE_CAIL = 0x01,
++	HARDWARE_CAIL = 0x02,
+ } ps_calibration_type;
+diff --git a/techpack/display/msm/sde/sde_crtc.c b/techpack/display/msm/sde/sde_crtc.c
+index 37782457d..e1ff05bb1 100644
+--- a/techpack/display/msm/sde/sde_crtc.c
++++ b/techpack/display/msm/sde/sde_crtc.c
+@@ -1531,6 +1531,9 @@ static void _sde_crtc_blend_setup_mixer(struct drm_crtc *crtc,
+ 			if (is_dim_valid) {
+ 				_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
+ 						mixer, cstate->fingerprint_dim_layer);
++				if (cstate->halium_fp_spot)
++					_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
++							mixer, cstate->halium_fp_spot);
+ 			}
+ 	}
+ 
+@@ -4722,6 +4725,7 @@ static int _sde_crtc_check_secure_state(struct drm_crtc *crtc,
+ #ifdef OPLUS_BUG_STABILITY
+ extern int lcd_closebl_flag_fp;
+ extern int oplus_dimlayer_hbm;
++extern int halium_session_hbm;
+ extern int oplus_dimlayer_aod;
+ extern int oplus_dimlayer_bl_alpha_value;
+ extern int oplus_dimlayer_bl_enable;
+@@ -4739,7 +4743,7 @@ static int sde_crtc_onscreenfinger_atomic_check(struct sde_crtc_state *cstate,
+ 	int zpos = INT_MAX;
+ 	int mode;
+ 	int fp_mode = oplus_onscreenfp_status;
+-	int dimlayer_hbm = oplus_dimlayer_hbm;
++	int dimlayer_hbm = oplus_dimlayer_hbm || READ_ONCE(halium_session_hbm);
+ 	int dimlayer_aod = oplus_dimlayer_aod;
+ 	int dimlayer_bl = 0;
+ 	int i;
+@@ -4793,6 +4797,7 @@ static int sde_crtc_onscreenfinger_atomic_check(struct sde_crtc_state *cstate,
+ 	cstate->fingerprint_dim_layer = NULL;
+ 	cstate->fingerprint_mode = false;
+ 	cstate->fingerprint_pressed = false;
++	cstate->halium_fp_spot = NULL;
+ 
+ 	/* initalize dim layer */
+ 	if (dimlayer_hbm || dimlayer_bl) {
+@@ -4874,6 +4879,15 @@ static int sde_crtc_onscreenfinger_atomic_check(struct sde_crtc_state *cstate,
+ 		if (fppressed_index >= 0)
+ #endif /* OPLUS_FEATURE_AOD_RAMLESS */
+ 			cstate->fingerprint_pressed = true;
++		/*
++		 * Halium: no compositor draws the pressed icon layer. While the
++		 * finger is down (notify_fppress) and HBM is on, draw a solid spot
++		 * over the sensor above the dim layer and report "pressed" so the
++		 * fingerprint HAL gets its UI ready event.
++		 */
++		else if (fp_mode && cstate->fingerprint_mode &&
++			 !halium_config_fp_spot(&cstate->base, zpos + 1))
++			cstate->fingerprint_pressed = true;
+ 		else
+ 			cstate->fingerprint_pressed = false;
+ 
+diff --git a/techpack/display/msm/sde/sde_crtc.h b/techpack/display/msm/sde/sde_crtc.h
+index cdcfa140a..dbce7300c 100644
+--- a/techpack/display/msm/sde/sde_crtc.h
++++ b/techpack/display/msm/sde/sde_crtc.h
+@@ -443,6 +443,8 @@ struct sde_crtc_state {
+ 	bool fingerprint_pressed;
+ 	bool fingerprint_defer_sync;
+ 	struct sde_hw_dim_layer *fingerprint_dim_layer;
++	/* Halium: solid spot over the UDFPS sensor when no icon layer exists */
++	struct sde_hw_dim_layer *halium_fp_spot;
+ #endif
+ 	int secure_session;
+ };
+diff --git a/techpack/display/oplus/oplus_display_panel.c b/techpack/display/oplus/oplus_display_panel.c
+index 5c8c18d73..e7e7fff5f 100644
+--- a/techpack/display/oplus/oplus_display_panel.c
++++ b/techpack/display/oplus/oplus_display_panel.c
+@@ -297,8 +297,13 @@ static int oplus_export_dmabuf(int buf_size)
+ 
+ static int panel_open(struct inode *inode, struct file *filp)
+ {
+-	if (panel_ref > 2) {
+-		pr_err("%s panel has already open\n", __func__);
++	/*
++	 * Halium: the fingerprint HAL wrapper, sensors, livedisplay and others
++	 * keep this open at once; the stock limit of 3 made a late opener (the
++	 * fingerprint wrapper: no HBM for UDFPS) fail silently.
++	 */
++	if (panel_ref > 7) {
++		pr_err("%s panel has already open (%s)\n", __func__, current->comm);
+ 		return -1;
+ 	}
+ 
+@@ -423,6 +428,13 @@ static const struct file_operations panel_ops =
+ 	.mmap               = panel_mmap,
+ };
+ 
++static char *oplus_panel_devnode(struct device *dev, umode_t *mode)
++{
++	if (mode)
++		*mode = 0666;
++	return NULL;
++}
++
+ static int __init oplus_display_panel_init(void)
+ {
+ 	int rc = 0;
+@@ -440,6 +452,12 @@ static int __init oplus_display_panel_init(void)
+ 		pr_err("%s class create error\n", __func__);
+ 		goto err_class_create;
+ 	}
++	/*
++	 * Halium: on Android init chowns the node to system before the HALs
++	 * start; here udev and the Android container start together, and the
++	 * fingerprint HAL wrapper (user system) opens it only once at startup.
++	 */
++	panel_class->devnode = oplus_panel_devnode;
+ 
+ 	cdev_init(&panel_cdev, &panel_ops);
+ 	rc = cdev_add(&panel_cdev, dev_num, 1);
+diff --git a/techpack/display/oplus/oplus_onscreenfingerprint.c b/techpack/display/oplus/oplus_onscreenfingerprint.c
+index 754a89af6..4c20080e5 100644
+--- a/techpack/display/oplus/oplus_onscreenfingerprint.c
++++ b/techpack/display/oplus/oplus_onscreenfingerprint.c
+@@ -28,6 +28,8 @@ bool oplus_skip_pcc = false;
+ bool apollo_backlight_enable = false;
+ struct drm_msm_pcc oplus_save_pcc;
+ int oplus_dimlayer_hbm = 0;
++/* Halium: HBM vote of the UDFPS enroll session, see halium_udfps_session() */
++int halium_session_hbm;
+ int oplus_dimlayer_hbm_saved = 0;
+ int oplus_dimlayer_aod = 0;
+ int oplus_aod_dim_alpha = CUST_A_NO;
+@@ -245,7 +247,7 @@ static int brightness_to_alpha(int brightness)
+ 		}
+ 	}
+ 
+-	if (oplus_dimlayer_hbm)
++	if (oplus_dimlayer_hbm || halium_session_hbm)
+ 		alpha = bl_to_alpha(brightness);
+ 	else if (oplus_dimlayer_aod)
+ 		alpha = bl_to_alpha_aod(brightness);
+@@ -754,6 +756,49 @@ int sde_crtc_config_fingerprint_dim_layer(struct drm_crtc_state *crtc_state, int
+ 	return 0;
+ }
+ 
++/*
++ * Halium: UDFPS sensor of the OnePlus 8 (config_udfps_sensor_props of the
++ * LineageOS instantnoodle overlay: x 546, y 1909, radius 118) in panel pixels,
++ * filled with the Lineage UDFPS color #ffffe6 (config_udfpsColor).
++ */
++#define HALIUM_FP_X	546
++#define HALIUM_FP_Y	1909
++#define HALIUM_FP_R	118
++
++int halium_config_fp_spot(struct drm_crtc_state *crtc_state, int stage)
++{
++	struct sde_crtc_state *cstate = to_sde_crtc_state(crtc_state);
++	struct drm_display_mode *mode = &crtc_state->adjusted_mode;
++	struct sde_hw_dim_layer *spot;
++	struct sde_kms *kms = _sde_crtc_get_kms_(crtc_state->crtc);
++
++	if (!kms || !kms->catalog || !cstate->fingerprint_dim_layer)
++		return -EINVAL;
++	if (cstate->num_dim_layers + 1 >= SDE_MAX_DIM_LAYERS)
++		return -EINVAL;
++	if ((stage + SDE_STAGE_0) >= kms->catalog->mixer[0].sblk->maxblendstages)
++		return -EINVAL;
++	if (HALIUM_FP_X + HALIUM_FP_R > mode->hdisplay ||
++	    HALIUM_FP_Y + HALIUM_FP_R > mode->vdisplay)
++		return -EINVAL;
++
++	spot = &cstate->dim_layer[cstate->num_dim_layers + 1];
++	spot->flags = SDE_DRM_DIM_LAYER_INCLUSIVE;
++	spot->stage = stage + SDE_STAGE_0;
++	spot->rect.x = HALIUM_FP_X - HALIUM_FP_R;
++	spot->rect.y = HALIUM_FP_Y - HALIUM_FP_R;
++	spot->rect.w = 2 * HALIUM_FP_R;
++	spot->rect.h = 2 * HALIUM_FP_R;
++	/*
++	 * green, blue, red (10 bit: the mixer takes value << 2 into 12 bit),
++	 * alpha (8 bit). #ffffe6 -> G 0x3ff, B 0x39b, R 0x3ff.
++	 */
++	spot->color_fill = (struct sde_mdss_color) {0x3ff, 0x39b, 0x3ff, 0xff};
++	cstate->halium_fp_spot = spot;
++
++	return 0;
++}
++
+ bool is_skip_pcc(struct drm_crtc *crtc)
+ {
+ 	if (sde_crtc_get_fingerprint_pressed(crtc->state))
+@@ -942,6 +987,81 @@ void oplus_dimlayer_vblank(struct drm_crtc *crtc) {
+ 	}
+ }
+ 
++/*
++ * Halium: biometryd enrolls without preEnroll/postEnroll, so the fingerprint
++ * HAL wrapper turns on HBM only for authenticate. The touch panel driver
++ * calls this when the Goodix HAL switches its fingerprint mode (enroll and
++ * authenticate start/stop). This is a separate HBM vote next to the
++ * wrapper's (oplus_dimlayer_hbm). The Goodix HAL leaves the fingerprint
++ * mode on after a finished enrollment, so the vote expires after
++ * HALIUM_UDFPS_TIMEOUT without finger activity. HBM is switched here, not
++ * on touch: switching it under the finger makes the panel report a false
++ * finger up.
++ */
++#define HALIUM_UDFPS_TIMEOUT	(20 * HZ)
++
++static void halium_udfps_commit(void)
++{
++	struct dsi_display *display = get_main_display();
++	struct drm_device *drm_dev;
++	struct drm_connector *conn;
++	struct drm_atomic_state *state;
++	struct drm_crtc_state *crtc_state;
++
++	if (!display || !display->drm_dev || !display->drm_conn ||
++	    !display->drm_conn->state || !display->drm_conn->state->crtc)
++		return;
++	drm_dev = display->drm_dev;
++	conn = display->drm_conn;
++
++	if (get_oplus_display_power_status() == OPLUS_DISPLAY_POWER_ON)
++		oplus_dimlayer_vblank(conn->state->crtc);
++
++	drm_modeset_lock_all(drm_dev);
++	state = drm_atomic_state_alloc(drm_dev);
++	if (state) {
++		state->acquire_ctx = drm_dev->mode_config.acquire_ctx;
++		crtc_state = drm_atomic_get_crtc_state(state, conn->state->crtc);
++		if (!IS_ERR(crtc_state))
++			drm_atomic_commit(state);
++		drm_atomic_state_put(state);
++	}
++	drm_modeset_unlock_all(drm_dev);
++}
++
++static void halium_udfps_set(bool on)
++{
++	if (READ_ONCE(halium_session_hbm) == on)
++		return;
++	WRITE_ONCE(halium_session_hbm, on);
++	pr_info("halium udfps: session hbm %s\n", on ? "on" : "off");
++	halium_udfps_commit();
++}
++
++static void halium_udfps_expire(struct work_struct *work)
++{
++	halium_udfps_set(false);
++}
++static DECLARE_DELAYED_WORK(halium_udfps_expire_work, halium_udfps_expire);
++
++void halium_udfps_session(bool on)
++{
++	if (on)
++		mod_delayed_work(system_wq, &halium_udfps_expire_work, HALIUM_UDFPS_TIMEOUT);
++	else
++		cancel_delayed_work(&halium_udfps_expire_work);
++	halium_udfps_set(on);
++}
++EXPORT_SYMBOL(halium_udfps_session);
++
++/* Finger on the sensor: keep a running enroll session alive. */
++void halium_udfps_activity(void)
++{
++	if (READ_ONCE(halium_session_hbm))
++		mod_delayed_work(system_wq, &halium_udfps_expire_work, HALIUM_UDFPS_TIMEOUT);
++}
++EXPORT_SYMBOL(halium_udfps_activity);
++
+ int oplus_display_panel_notify_fp_press(void *data)
+ {
+ 	struct dsi_display *display = get_main_display();
+@@ -1077,10 +1197,12 @@ int oplus_display_panel_notify_fp_press(void *data)
+ 	}
+ #endif /* OPLUS_FEATURE_AOD_RAMLESS */
+ 
+-	if (onscreenfp_status) {
+-		err = drm_atomic_commit(state);
+-		drm_atomic_state_put(state);
+-	}
++	/*
++	 * Halium: also commit on release, nothing else redraws a static
++	 * screen to drop HBM and the sensor spot (and the state leaked).
++	 */
++	err = drm_atomic_commit(state);
++	drm_atomic_state_put(state);
+ 
+ #ifdef OPLUS_FEATURE_AOD_RAMLESS
+ 	if (display->panel->oplus_priv.is_aod_ramless && mode_changed) {
+diff --git a/techpack/display/oplus/oplus_onscreenfingerprint.h b/techpack/display/oplus/oplus_onscreenfingerprint.h
+index 7b5c1b135..83c6ef3d9 100644
+--- a/techpack/display/oplus/oplus_onscreenfingerprint.h
++++ b/techpack/display/oplus/oplus_onscreenfingerprint.h
+@@ -48,6 +48,8 @@ bool sde_crtc_get_fingerprint_pressed(struct drm_crtc_state *crtc_state);
+ 
+ int sde_crtc_set_onscreenfinger_defer_sync(struct drm_crtc_state *crtc_state, bool defer_sync);
+ 
++int halium_config_fp_spot(struct drm_crtc_state *crtc_state, int stage);
++
+ int sde_crtc_config_fingerprint_dim_layer(struct drm_crtc_state *crtc_state, int stage);
+ 
+ bool is_skip_pcc(struct drm_crtc *crtc);

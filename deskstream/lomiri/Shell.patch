@@ -1,0 +1,91 @@
+--- orig/Shell.qml	2026-11-23 15:20:33.025980112 +0100
++++ new/Shell.qml	2026-11-24 20:30:35.708974961 +0100
+@@ -252,6 +252,21 @@
+     }
+ 
+     function startApp(appId) {
++        // instantnoodle: with the phone and the streamed desktop side by
++        // side, an app (single instance) opens on, or comes over to, the
++        // screen whose launcher asked for it, not wherever it was last.
++        var workspace = screenWindow.screen ? screenWindow.screen.currentWorkspace : null;
++        if (workspace && Screens.count > 1) {
++            workspace.activate();
++            var app = ApplicationManager.findApplication(appId);
++            if (app && app.surfaceList) {
++                for (var i = 0; i < app.surfaceList.count; i++) {
++                    var surface = app.surfaceList.get(i);
++                    if (surface)
++                        WorkspaceManager.moveSurfaceToWorkspace(surface, workspace);
++                }
++            }
++        }
+         if (!ApplicationManager.findApplication(appId)) {
+             ApplicationManager.startApplication(appId);
+         }
+@@ -448,6 +463,12 @@
+         anchors.fill: parent
+         sourceComponent: {
+             if (shell.mode != "shell") {
++                // instantnoodle: the streamed virtual desktop is unlocked by
++                // deskstream (phone PIN entered in the browser) and exists
++                // only while an authenticated client is connected; the
++                // phone's lock screen must not cover or suspend it.
++                if (screenWindow.isVirtual === true)
++                    return remoteDesktopGreeter;
+                 if (screenWindow.primary) return integratedGreeter;
+                 return secondaryGreeter;
+             }
+@@ -516,6 +537,31 @@
+         }
+     }
+ 
++    // instantnoodle: the streamed desktop's greeter is never shown (see the
++    // loader above). ShimGreeter lacks part of the API the shell calls when
++    // an app is focused, which aborted app activation, so provide it all.
++    Component {
++        id: remoteDesktopGreeter
++        Item {
++            readonly property bool active: false
++            readonly property bool animating: false
++            readonly property bool fullyShown: false
++            readonly property bool hasLockedApp: false
++            readonly property bool locked: false
++            readonly property bool shown: false
++            readonly property bool waiting: false
++            property string lockedApp: ""
++
++            function forceShow() {}
++            function showNow() {}
++            function notifyAboutToFocusApp(appId) {}
++            function notifyAppFocused(appId) {}
++            function notifyAppFocusRequested(appId) {}
++            function notifyUserRequestedApp(appId) {}
++            function notifyShowingDashFromDrag(appId) { return false; }
++        }
++    }
++
+     Component {
+         id: secondaryGreeter
+         SecondaryGreeter {
+@@ -1000,8 +1046,19 @@
+ 
+         z: itemGrabber.z + 1
+         topBoundaryOffset: panel.panelHeight
+-        enabled: shell.hasMouse && screenWindow.active
+-        visible: enabled
++        // instantnoodle: only the active screen gets a pointer, and the
++        // phone panel stays the primary (hence active) screen; without this
++        // the shell dropped every mouse event on the streamed desktop.
++        // A shell left over from an earlier desktop (screens get recreated)
++        // must not keep a pointer: the shell sends mouse events to the first
++        // enabled one.
++        enabled: shell.hasMouse && (screenWindow.active ||
++                 (screenWindow.isVirtual === true && Screens.count > 1 &&
++                  Screens.indexOf(screenWindow.screen) >= 0))
++        // instantnoodle: on the streamed desktop the viewer's own mouse
++        // cursor is the cursor (no video latency); drawing ours as well
++        // would show a second, lagging one.
++        visible: enabled && screenWindow.isVirtual !== true
+ 
+         property bool mouseNeverMoved: true
+         Binding {

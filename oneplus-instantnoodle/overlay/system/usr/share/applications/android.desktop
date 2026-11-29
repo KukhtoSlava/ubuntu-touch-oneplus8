@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Android
+Name[ru]=Android
+Comment=Android apps (Waydroid)
+Comment[ru]=Приложения Android (Waydroid)
+Exec=/usr/libexec/instantnoodle/android-phone
+Icon=/usr/share/icons/hicolor/512x512/apps/waydroid.png
+Terminal=false
+X-Lomiri-Touch=true
+X-Lomiri-Supported-Orientations=portrait

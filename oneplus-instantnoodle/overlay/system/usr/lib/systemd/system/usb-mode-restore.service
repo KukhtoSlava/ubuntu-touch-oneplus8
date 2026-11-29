@@ -1,0 +1,11 @@
+[Unit]
+Description=Leave usb-moded's boot-time developer mode for the configured USB mode
+After=usb-rescue-mode-off.service usb-moded.service
+Requires=usb-moded.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/instantnoodle/usb-mode-restore
+
+[Install]
+WantedBy=graphical.target

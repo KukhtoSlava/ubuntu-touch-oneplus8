@@ -1,0 +1,19 @@
+[Unit]
+Description=Start the built-in QCA WLAN driver (write ON to /dev/wlan)
+# qcacld-3.0 is built into the kernel. It creates /dev/wlan and stays dormant
+# until userspace writes "ON" (the Android Wi-Fi HAL does this on stock).
+# Firmware and the MAC (persist/qca6390/wlan_mac.bin) come from the container,
+# so wait for it to finish booting first.
+After=lxc-android-config.service
+Wants=lxc-android-config.service
+ConditionPathExists=/dev/wlan
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=180
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 90); do [ "$(/usr/bin/getprop sys.boot_completed 2>/dev/null)" = 1 ] && exit 0; sleep 1; done; echo "sys.boot_completed not seen, trying anyway"'
+ExecStart=/bin/sh -c 'up() { ls /sys/class/net | grep -q "^wl"; }; for i in 1 2 3 4 5; do up && { echo "wlan interface is up"; exit 0; }; echo ON > /dev/wlan 2>/dev/null; sleep 3; done; up || { echo "wlan interface did not appear"; exit 1; }'
+
+[Install]
+WantedBy=multi-user.target
