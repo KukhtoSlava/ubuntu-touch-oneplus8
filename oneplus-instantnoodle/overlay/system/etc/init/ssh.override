@@ -1,0 +1,3 @@
+# instantnoodle: UBports' devel image script puts an upstart job here
+# (ssh.override). Upstart is not used on Ubuntu Touch 24.04; kept empty.
+manual

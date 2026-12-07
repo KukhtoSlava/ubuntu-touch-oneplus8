@@ -129,6 +129,10 @@ def main():
     push = dump("/usr/lib/lomiri-push-service/lomiri-push-service")
     check(_os.path.exists(ours) and push == open(ours, "rb").read(),
           "lomiri-push-service: our build (pushfix, keep-alive 15 min)")
+    # No debug access in the image: adbd asks to approve computers, no
+    # passwordless SSH job from UBports' devel image script.
+    check(b"ADBD_SECURE=1" in dump("/etc/default/adbd"), "adbd: secure (computers need approval)")
+    check(b"PermitEmptyPasswords" not in dump("/etc/init/ssh.override"), "no passwordless SSH job")
     net = dump("/usr/lib/waydroid/data/scripts/waydroid-net.sh")
     check(b"CHECKSUM --checksum-fill 2>/dev/null || true" in net, "waydroid-net.sh: CHECKSUM optional")
     for unit_dir, unit in [("/usr/lib/systemd/user/ubuntu-touch-session.target.wants", "deskshell.service"),

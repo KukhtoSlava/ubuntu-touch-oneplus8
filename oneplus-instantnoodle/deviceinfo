@@ -11,11 +11,12 @@ deviceinfo_arch="aarch64"
 deviceinfo_halium_version="13"
 deviceinfo_ubuntu_touch_release="24.04-2.x"
 
-# Same commit as the kernel of the Lineage 20 build above (4.19.304,
-# g5dea892fe7e4), so the vendor matches. Local checkout is linked into
+# LineageOS 20's kernel at the commit of the Lineage 20 build above
+# (4.19.304, g5dea892fe7e4, so the vendor matches) plus our changes: branch
+# ubuntu-touch of the fork below. A local checkout (../kernel) is linked into
 # workdir/downloads by build.sh.
-deviceinfo_kernel_source="https://github.com/LineageOS/android_kernel_oneplus_sm8250"
-deviceinfo_kernel_source_branch="lineage-20"
+deviceinfo_kernel_source="https://github.com/KukhtoSlava/android_kernel_oneplus_sm8250"
+deviceinfo_kernel_source_branch="ubuntu-touch"
 deviceinfo_kernel_defconfig="vendor/kona-perf_defconfig vendor/debugfs.config halium.config"
 deviceinfo_kernel_clang_compile="true"
 # Same as Lineage: LLVM=1 LLVM_IAS=1

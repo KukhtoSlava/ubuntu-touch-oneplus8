@@ -1,0 +1,4 @@
+# instantnoodle: adbd asks the phone to approve every new computer ("secure
+# ADBD"). UBports' devel image script (prepare-fake-ota.sh) writes 0 here to
+# ease debugging; a published image must not let any computer in.
+ADBD_SECURE=1

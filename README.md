@@ -97,10 +97,9 @@ independent compositor runs only while a browser watches.
 
 Linux host (Ubuntu 22.04 was used). What is not in the repository:
 
-- **Kernel**: `git clone https://github.com/LineageOS/android_kernel_oneplus_sm8250 -b lineage-20 kernel`,
-  check out `5dea892fe7e4`, apply `kernel-patches/apparmor/*.patch` and
-  `kernel-patches/0005-*.patch`, copy `kernel-patches/halium.config` to
-  `arch/arm64/configs/`.
+- **Kernel**: `git clone -b ubuntu-touch https://github.com/KukhtoSlava/android_kernel_oneplus_sm8250 kernel`
+  next to `oneplus-instantnoodle/` — LineageOS 20's kernel (`5dea892fe7e4`,
+  4.19.304) with our commits on top (the same changes as `kernel-patches/`).
 - **DTB/DTBO**: `oneplus-instantnoodle/prebuilt/kona.dtb` and `dtbo.img` from
   the official `lineage-20.0-20240213-nightly-instantnoodle-signed.zip`
   (`tools/extract_payload.py`); the same build gives `vendor.img`, `odm.img`
@@ -150,8 +149,10 @@ the system image from the latest UBports 24.04-2.x rootfs.
   | `vbmeta.img` | `1b3d0201031ffafcec9b0716d98f60ae9b8af84dd4a0a4b206b623745ea0ae3c` |
   | `dtbo.img` | `41574d7151c32920fd9cb0ef5a524c7bd5221cedff0b4ec18c69a1a4facfc7d9` |
 
-- **The Ubuntu Touch images** `boot.img`, `dtbo.img`, `system.img`: build them
-  as described in [Building](#building).
+- **The Ubuntu Touch images** `boot.img`, `dtbo.img` and `system.img.xz` from
+  the [latest release](https://github.com/KukhtoSlava/ubuntu-touch-oneplus8/releases/latest)
+  (check them against its `SHA256SUMS`, then `unxz system.img.xz`), or build
+  them yourself as described in [Building](#building).
 
 > ⚠️ **Never flash the firmware images from the LineageOS 20 package**
 > (`abl`, `xbl`, `modem`, …). They are older than OxygenOS 13.1 and can leave
@@ -194,7 +195,7 @@ With the phone in the bootloader (`fastboot devices` lists it):
 
 ```sh
 cd oneplus-instantnoodle
-./flash.sh /path/to/lineage-20-images out/images
+./flash.sh /path/to/lineage-20-images /path/to/ubuntu-touch-images   # boot.img, dtbo.img, system.img
 ```
 
 `flash.sh` checks that the device is a OnePlus 8 (`kona`), then flashes
@@ -226,13 +227,11 @@ Updates replace only the system and keep your data:
 
 ```sh
 # phone in the bootloader
+fastboot flash boot_a boot.img
 fastboot reboot fastboot
-fastboot flash system_a out/images/system.img
+fastboot flash system_a system.img
 fastboot reboot
 ```
-
-When `boot.img` changed too (kernel), also `fastboot flash boot_a out/images/boot.img`
-from the bootloader first.
 
 ### Back to Android
 
