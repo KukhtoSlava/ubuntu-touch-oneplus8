@@ -270,5 +270,18 @@ It needs a debug image (`DEBUG=1 ./make-images.sh`: SSH with your own key in
 Built on the work of [UBports](https://ubports.com) (Ubuntu Touch, Lomiri,
 the Halium build tools), [Halium](https://halium.org),
 [LineageOS](https://lineageos.org) (kernel, vendor) and
-[Waydroid](https://waydro.id). Files taken from those projects keep their
-licenses; patches are under the license of what they patch.
+[Waydroid](https://waydro.id).
+
+## License
+
+Copyright © 2026 Slava Kukhto.
+
+This project is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version — see [`LICENSE`](LICENSE). It comes with no warranty.
+
+Files taken from other projects, and patches to them, keep their own
+licenses: the kernel patches are GPL-2.0 like the Linux kernel; the
+Settings pages, Lomiri and app patches, the Waydroid network script and the
+lomiri-push-service patch come from GPL-3.0 projects.
