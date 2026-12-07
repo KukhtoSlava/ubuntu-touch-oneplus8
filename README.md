@@ -6,15 +6,25 @@ its own: plug the phone into a computer (or reach it over Wi‑Fi), open a web
 page, and you get a full desktop with windows, a dock and your phone's apps —
 streamed from the phone's GPU, while the phone screen stays a phone.
 
-| PC desktop in the browser | Android apps on the desktop |
+**On a PC, in the browser**
+
+| Desktop | Android apps on the desktop |
 |---|---|
 | ![Desktop](docs/screenshots/desktop.png) | ![Android](docs/screenshots/android.png) |
 | **System monitor** | **App menu** |
 | ![System monitor](docs/screenshots/sysmon.png) | ![Menu](docs/screenshots/menu.png) |
 
+**On the phone**
+
+| Lock screen | Settings | Desktop on PC |
+|:---:|:---:|:---:|
+| <img src="docs/screenshots/phone-lock.png" width="240"> | <img src="docs/screenshots/phone-settings.png" width="240"> | <img src="docs/screenshots/phone-desktop.png" width="240"> |
+| **USB modes** | **Battery and charging limit** | **Android (Waydroid)** |
+| <img src="docs/screenshots/phone-usb.png" width="240"> | <img src="docs/screenshots/phone-battery.png" width="240"> | <img src="docs/screenshots/phone-android.png" width="240"> |
+
 > Status: personal port, daily-driven by its author. Not affiliated with
-> UBports or OnePlus. Flashing replaces Android and wipes data — read
-> [Flashing](#flashing) first.
+> UBports or OnePlus. Installing replaces Android and wipes data — read
+> [Installation](#installation) first.
 
 ## What works
 
@@ -111,26 +121,123 @@ python3 ../tools/check-image.py   # sanity checks on the built image
 and boot image with UBports' halium-generic-adaptation-build-tools, and
 the system image from the latest UBports 24.04-2.x rootfs.
 
-## Flashing
+## Installation
 
-The phone must be unlocked, with **OxygenOS 13.1 firmware** (`abl`, `xbl`,
-modem…). Never flash the firmware images from the LineageOS 20 package: they
-are older and can brick the bootloader.
+> This replaces Android and **erases everything on the phone**. Back up first.
+> It is a personal port: no warranty, you do this at your own risk.
 
-First install (wipes userdata):
+### What you need
+
+- **A OnePlus 8** (`instantnoodle`): IN2010, IN2011, IN2013 or IN2015 (tested
+  on IN2013). The T-Mobile IN2017 needs OnePlus' unlock token first; the
+  Verizon 5G UW model is a different device and is not supported.
+- **OxygenOS 13.1 firmware** on the phone (tested with 13.1.0.593). The port
+  keeps OnePlus' firmware (bootloader, modem, …) and runs on top of it.
+- **A computer** with a recent [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)
+  (`adb`, `fastboot`) and a USB cable.
+- **LineageOS 20 for instantnoodle**, build `lineage-20.0-20240213-nightly`:
+  its recovery (for `fastbootd`) and its `vendor`, `odm` and `vbmeta` images
+  (Ubuntu Touch runs on the Android 13 vendor). LineageOS no longer offers
+  version 20 for download; if you find a copy, extract the images from its
+  `payload.bin` with `tools/extract_payload.py` and check them:
+
+  | Image | SHA-256 |
+  |---|---|
+  | `payload.bin` | `4b2bc3aa47eddc9ede64b11fb531b6f1dc19c1dacaeff0e593ef1d87b855839f` |
+  | `recovery.img` | `616aabd639e769972c0ba0e2c31312c7e8fb56b21973ebcdd0f58f7d92b69d32` |
+  | `vendor.img` | `2d944e0259489cf6ac07cf7be937aa6c07635bcae7622ec1866e86cfa2b5742a` |
+  | `odm.img` | `5b13aa04f9380fd590943b44096a827f610ac3a913bb7d62d35e573ab82dfb0f` |
+  | `vbmeta.img` | `1b3d0201031ffafcec9b0716d98f60ae9b8af84dd4a0a4b206b623745ea0ae3c` |
+  | `dtbo.img` | `41574d7151c32920fd9cb0ef5a524c7bd5221cedff0b4ec18c69a1a4facfc7d9` |
+
+- **The Ubuntu Touch images** `boot.img`, `dtbo.img`, `system.img`: build them
+  as described in [Building](#building).
+
+> ⚠️ **Never flash the firmware images from the LineageOS 20 package**
+> (`abl`, `xbl`, `modem`, …). They are older than OxygenOS 13.1 and can leave
+> the phone unable to boot. The steps below never touch them.
+
+### 1. Update OxygenOS and unlock the bootloader
+
+1. Update the phone to **OxygenOS 13.1** (Settings › System updates). Firmware
+   lives in two copies (slots A and B) and Ubuntu Touch goes to slot A, so
+   install the 13.1 update **twice** (or install the full 13.1 package again
+   after rebooting) to have it in both slots.
+2. Enable developer options (Settings › About device › tap *Build number*
+   seven times), then turn on **OEM unlocking** and **USB debugging**.
+3. Unlock — this wipes the phone:
+
+   ```sh
+   adb reboot bootloader
+   fastboot oem unlock          # confirm on the phone with the volume keys and power
+   ```
+
+   The phone resets and reboots into Android; skip its setup, enable USB
+   debugging again and go on.
+
+### 2. Install the LineageOS recovery
+
+Flashing the system partitions needs `fastbootd`, the fastboot mode inside
+recovery. LineageOS' recovery provides it:
 
 ```sh
-./flash.sh <lineage-20-images-dir> out/images     # phone in bootloader mode
+adb reboot bootloader
+fastboot flash recovery_a recovery.img
+fastboot reboot fastboot     # the phone shows "fastbootd"
+fastboot getvar is-userspace # must say: is-userspace: yes
+fastboot reboot bootloader
 ```
 
-Updates keep your data:
+### 3. Flash Ubuntu Touch
+
+With the phone in the bootloader (`fastboot devices` lists it):
 
 ```sh
-adb/ssh: sudo reboot bootloader
+cd oneplus-instantnoodle
+./flash.sh /path/to/lineage-20-images out/images
+```
+
+`flash.sh` checks that the device is a OnePlus 8 (`kona`), then flashes
+`boot_a`, `dtbo_a` and `vbmeta_a` (verification off), switches to slot A,
+goes to `fastbootd`, removes the unused `product_a`/`system_ext_a`, flashes
+`vendor_a`, `odm_a` and `system_a`, wipes userdata and reboots. The first boot
+takes a few minutes; then Ubuntu Touch's welcome wizard starts.
+
+To get into the bootloader without a computer command: power the phone off,
+then hold **Volume up + Volume down + Power**.
+
+### 4. After the first boot
+
+- **Desktop on a PC**: open *Settings › Desktop on PC* and turn it on. Connect
+  the phone and the computer: the same Wi‑Fi, the phone's hotspot, or a USB
+  cable with *Settings › USB › Desktop on PC*. Open the address the page
+  shows (`https://…:8443`) in the computer's browser, accept the self-signed
+  certificate once, choose *Ask the phone* and tap *Allow* on the phone. The
+  browser is remembered after that.
+- **Android apps**: once, in the Terminal app, run `sudo waydroid init`
+  (downloads ~1 GB of LineageOS 20 images; `sudo` asks for your lock-screen
+  passcode). Then an *Android* icon appears on the phone and Android apps in
+  the desktop's menu.
+- **Charging limit**: *Settings › Battery › Charging*.
+
+### Updating
+
+Updates replace only the system and keep your data:
+
+```sh
+# phone in the bootloader
 fastboot reboot fastboot
 fastboot flash system_a out/images/system.img
 fastboot reboot
 ```
+
+When `boot.img` changed too (kernel), also `fastboot flash boot_a out/images/boot.img`
+from the bootloader first.
+
+### Back to Android
+
+Install LineageOS or OxygenOS following their own instructions (OnePlus'
+MSM Download Tool restores the phone completely).
 
 ## Testing
 
